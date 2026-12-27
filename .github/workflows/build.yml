@@ -1,0 +1,117 @@
+# Builds my own version of Litefin (https://github.com/MoazSalem/litefin, MPL-2.0):
+# the original source at the commit below + my-changes.patch from this repository.
+name: Build my Litefin
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - my-changes.patch
+      - .github/workflows/build.yml
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build
+  cancel-in-progress: true
+
+env:
+  LITEFIN_COMMIT: b033f39c7b96ba1ef5d5d3cd12b00a312797f285
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Get my changes
+        uses: actions/checkout@v4
+        with:
+          path: mine
+
+      - name: Get the original Litefin
+        uses: actions/checkout@v4
+        with:
+          repository: MoazSalem/litefin
+          ref: ${{ env.LITEFIN_COMMIT }}
+          path: litefin
+
+      - name: Add my changes
+        working-directory: litefin
+        run: git apply --whitespace=nowarn ../mine/my-changes.patch
+
+      - name: Prepare the signing key
+        working-directory: litefin/src-tauri/gen/android
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+        run: |
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "::error::The secret SIGNING_KEY is missing. Add it in Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+          printf '%s' "$SIGNING_KEY" | tr -d ' \r\n' | base64 -d > my-key.p12
+          if ! keytool -list -keystore my-key.p12 -storepass litefin -alias litefin > /dev/null 2>&1; then
+            echo "::error::The secret SIGNING_KEY is not complete. Copy the whole content of signing-key.txt again."
+            exit 1
+          fi
+          printf 'storePassword=litefin\nkeyPassword=litefin\nkeyAlias=litefin\nstoreFile=my-key.p12\n' > keystore.properties
+          # The original repository leaves this small launcher out
+          if [ ! -f gradlew ]; then
+            printf '#!/bin/sh\nexec java -classpath "$(dirname "$0")/gradle/wrapper/gradle-wrapper.jar" org.gradle.wrapper.GradleWrapperMain "$@"\n' > gradlew
+          fi
+          chmod +x gradlew
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: litefin/package-lock.json
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Prepare the Android tools
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          NDK=$(find "$ANDROID_HOME/ndk" -maxdepth 1 -mindepth 1 2>/dev/null | sort -V | tail -n 1)
+          if [ -z "$NDK" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;26.3.11579264" > /dev/null
+            NDK="$ANDROID_HOME/ndk/26.3.11579264"
+          fi
+          echo "NDK_HOME=$NDK" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: litefin/src-tauri -> target
+
+      - name: Install the project's packages
+        working-directory: litefin
+        run: npm ci --no-audit --no-fund
+
+      - name: Test my changes
+        working-directory: litefin
+        run: node --test tests/LocalItemQuery.test.js
+
+      - name: Build the app
+        working-directory: litefin
+        run: |
+          npx tauri android build --apk --split-per-abi --target aarch64 --target armv7
+          node scripts/move-tauri-artifacts.js
+          ls -l Litefin-*-Android-*.apk
+
+      - name: Publish
+        working-directory: litefin
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-${{ github.run_number }}" Litefin-*-Android-*.apk \
+            --repo "${{ github.repository }}" --latest \
+            --title "My Litefin, build ${{ github.run_number }}" \
+            --notes "Litefin ${LITEFIN_COMMIT} with my-changes.patch"
