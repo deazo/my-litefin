@@ -933,10 +933,10 @@ index febfb030..2a2c0aa0 100644
  </resources>
 \ No newline at end of file
 diff --git a/src/api/ApiClient.js b/src/api/ApiClient.js
-index 832ccb4f..f12d1171 100644
+index 832ccb4f..07c838da 100644
 --- a/src/api/ApiClient.js
 +++ b/src/api/ApiClient.js
-@@ -9,6 +9,12 @@
+@@ -9,6 +9,13 @@
   * ============================================================================
   */
  
@@ -946,10 +946,11 @@ index 832ccb4f..f12d1171 100644
 +    queryCollectionFolders,
 +    queryLocally
 +} from '../utils/LocalItemQuery.js';
++import { getResumeMinutes } from '../utils/ResumeFilter.js';
  import { eventBus } from '../core/EventBus.js';
  import { state } from '../core/StateManager.js';
  import { tizenAdapter } from '../tizen/TizenAdapter.js';
-@@ -1575,6 +1581,10 @@ export class ApiClient {
+@@ -1575,6 +1582,10 @@ export class ApiClient {
       * @param {Object} [options={}] - Network and error handling options
       */
      async getItems(params = {}, options = {}) {
@@ -960,7 +961,31 @@ index 832ccb4f..f12d1171 100644
          // Standard baseline parameters for item queries
          const defaults = {
              UserId: this._userId,
-@@ -2225,6 +2235,18 @@ export class ApiClient {
+@@ -1685,10 +1696,19 @@ export class ApiClient {
+          * JF12+ canonical: GET /UserItems/Resume?userId=...
+          * Legacy (pre-12):  GET /Users/{userId}/Items/Resume
+          */
+-        if (this.isJF12Plus()) {
+-            return this.get('/UserItems/Resume', { UserId: this._userId, ...defaults, ...params });
+-        }
+-        return this.get(`/Users/${this._userId}/Items/Resume`, { ...defaults, ...params });
++        const minTicks = getResumeMinutes() * 60 * 10000000;
++        // Within one series, the episode to go on with is wanted however far it was watched
++        const wanted = { ...defaults, ...params };
++        const isFiltered = minTicks > 0 && !params.ParentId;
++        const query = isFiltered ? { ...wanted, Limit: wanted.Limit * 3 + 10 } : wanted;
++        const result = this.isJF12Plus()
++            ? await this.get('/UserItems/Resume', { UserId: this._userId, ...query })
++            : await this.get(`/Users/${this._userId}/Items/Resume`, query);
++        if (!isFiltered || !result?.Items) return result;
++        const items = result.Items.filter(
++            (item) => item.Type !== 'Movie' || (item.UserData?.PlaybackPositionTicks || 0) >= minTicks
++        ).slice(0, wanted.Limit);
++        return { ...result, Items: items };
+     }
+ 
+     /**
+@@ -2225,6 +2245,18 @@ export class ApiClient {
          return this.post(`/Collections/${collectionId}/Items?${qs}&UserId=${encodeURIComponent(this._userId)}`);
      }
  
@@ -979,7 +1004,7 @@ index 832ccb4f..f12d1171 100644
      /**
       * Gets the collections that include the specified item.
       * Tries the native Jellyfin endpoint (/Items/{itemId}/Collections) first.
-@@ -3261,6 +3283,50 @@ export class ApiClient {
+@@ -3261,6 +3293,67 @@ export class ApiClient {
          return this.delete(`/Users/${this._userId}/FavoriteItems/${itemId}`);
      }
  
@@ -992,6 +1017,23 @@ index 832ccb4f..f12d1171 100644
 +        const data = await this.get(`/api/UserRatings/MyRating/${itemId}`);
 +        if (data?.success !== true) throw new Error('User Ratings plugin not available');
 +        return { rating: data.rating || null, note: data.note || null };
++    }
++
++    /** Every rating that the MDBList plugin of the server has for a title. */
++    async getPluginRatings(itemId) {
++        return this.get('/Plugins/MdbListRatings/CachedByItemId', { itemId });
++    }
++
++    /**
++     * Delete collections. Their films and series are kept.
++     * @param {string[]} ids
++     */
++    async deleteCollections(ids) {
++        // Deleting any other item would delete its files, so each one is checked first
++        const found = await this.getItems({ Ids: ids.join(','), Limit: ids.length, Fields: '', EnableUserData: false });
++        const collections = (found?.Items || []).filter((item) => item.Type === 'BoxSet' && ids.includes(item.Id));
++        if (collections.length !== ids.length) throw new Error('Not all of these are collections');
++        for (const collection of collections) await this.delete(`/Items/${collection.Id}`);
 +    }
 +
 +    /**
@@ -1030,6 +1072,60 @@ index 832ccb4f..f12d1171 100644
      /**
       * Mark an item as played (watched).
       *
+diff --git a/src/api/profiles/AndroidProfile.js b/src/api/profiles/AndroidProfile.js
+index 91f076bc..8e0789f5 100644
+--- a/src/api/profiles/AndroidProfile.js
++++ b/src/api/profiles/AndroidProfile.js
+@@ -297,13 +297,15 @@ export function buildJellyfinProfile(options = {}) {
+ 
+     // Audio format passthrough settings
+     const dtsSetting = PlayerSettings.get('enableDts');
+-    const enableDts = dtsSetting === 'disable' ? false : true;
++    // A TV between this device and the receiver only lets stereo and Dolby Digital through
++    const throughTv = PlayerSettings.get('receiverThroughTv') === true;
++    const enableDts = dtsSetting !== 'disable' && !throughTv;
+ 
+     const trueHdSetting = PlayerSettings.get('enableTrueHd');
+-    const enableTrueHd = trueHdSetting === 'disable' ? false : true;
++    const enableTrueHd = trueHdSetting !== 'disable' && !throughTv;
+ 
+     const eac3Setting = PlayerSettings.get('enableEac3');
+-    const enableEac3 = eac3Setting === 'disable' ? false : true;
++    const enableEac3 = eac3Setting !== 'disable' && !throughTv;
+ 
+     // Enforce numeric channel count for DTO serialization
+     const userMaxChannels = PlayerSettings.get('allowedAudioChannels');
+@@ -507,6 +509,15 @@ export function buildJellyfinProfile(options = {}) {
+         }
+     ];
+ 
++    if (throughTv) {
++        // Decoded here, these would reach the receiver as stereo
++        codecProfiles.push({
++            Type: 'VideoAudio',
++            Codec: 'aac,flac,opus,vorbis,pcm,wav,mp3,mp2',
++            Conditions: [{ Condition: 'LessThanEqual', Property: 'AudioChannels', Value: '2', IsRequired: false }]
++        });
++    }
++
+     // -------------------------------------------------------------------------
+     // Video Transcode Codec Resolution (MPEG-TS & fMP4 HLS)
+     // -------------------------------------------------------------------------
+@@ -540,11 +551,12 @@ export function buildJellyfinProfile(options = {}) {
+     // -------------------------------------------------------------------------
+     const transAudioCodecs = [];
+     if (enableEac3) transAudioCodecs.push('eac3');
+-    transAudioCodecs.push('ac3', 'aac', 'mp3');
++    transAudioCodecs.push('ac3');
++    if (!throughTv) transAudioCodecs.push('aac', 'mp3');
+     const transAudioCodecString = transAudioCodecs.join(',');
+ 
+     // MP4/fMP4 containers can additionally carry lossless FLAC audio
+-    const mp4TransAudioCodecString = [...transAudioCodecs, 'flac'].join(',');
++    const mp4TransAudioCodecString = (throughTv ? transAudioCodecs : [...transAudioCodecs, 'flac']).join(',');
+ 
+     // -------------------------------------------------------------------------
+     // Transcoding Fallback Profiles (HLS Stream Delivery)
 diff --git a/src/components/AdvancedFilterModal.js b/src/components/AdvancedFilterModal.js
 new file mode 100644
 index 00000000..0d35d5c5
@@ -1977,10 +2073,10 @@ index 00000000..9d0c8f46
 +
 +export default CollectionModal;
 diff --git a/src/locales/en-us.json b/src/locales/en-us.json
-index 689eaeab..cdcbc72a 100644
+index 689eaeab..96c531c8 100644
 --- a/src/locales/en-us.json
 +++ b/src/locales/en-us.json
-@@ -1897,5 +1897,86 @@
+@@ -1897,5 +1897,102 @@
      "YearLabel": "Year: {0}",
      "YearValue": "{0} year",
      "Yes": "Yes",
@@ -2066,13 +2162,29 @@ index 689eaeab..cdcbc72a 100644
 +    "RuleMinutes": "{0} minutes",
 +    "RuleDays": "{0} days",
 +    "RuleYears": "{0} years",
-+    "RuleOpenHint": "Combine rules on any field: director, actor, rating, year, tag…"
++    "RuleOpenHint": "Combine rules on any field: director, actor, rating, year, tag…",
++    "RatingSort": "Rating: {0}",
++    "RatingsCollecting": "Collecting the ratings, first time only: {0}",
++    "RatingsMissing": "These ratings could not be read from the server",
++    "DeleteCollectionsCount": "Delete {0} collections…",
++    "DeleteCollectionsConfirm": "Delete {0}? The films stay in your library.",
++    "DeleteCollectionsYes": "Delete",
++    "CollectionsDeleted": "Collections deleted: {0}",
++    "CollectionsNotDeleted": "The collections could not be deleted",
++    "ClearFilters": "Clear filters",
++    "ResumeMinimum": "Continue Watching: Minimum Time",
++    "ResumeMinimumDescription": "A film only appears in Continue Watching once it was watched up to this point. Episodes always appear.",
++    "ResumeMinimumOff": "No minimum",
++    "PreviousTitle": "Previous in the list",
++    "NextTitle": "Next in the list",
++    "ReceiverThroughTv": "Receiver Connected Through the TV (ARC)",
++    "ReceiverThroughTvDescription": "For a TV that only passes stereo and Dolby Digital on to the receiver. Surround sound in any other format is converted to Dolby Digital 5.1 by the server; the picture is not changed."
  }
 diff --git a/src/locales/fr.json b/src/locales/fr.json
-index 9db31caa..018ef069 100644
+index 9db31caa..a5342702 100644
 --- a/src/locales/fr.json
 +++ b/src/locales/fr.json
-@@ -1897,5 +1897,86 @@
+@@ -1897,5 +1897,102 @@
      "YearLabel": "Année : {0}",
      "YearValue": "{0} an",
      "Yes": "Oui",
@@ -2158,21 +2270,38 @@ index 9db31caa..018ef069 100644
 +    "RuleMinutes": "{0} minutes",
 +    "RuleDays": "{0} jours",
 +    "RuleYears": "{0} ans",
-+    "RuleOpenHint": "Combinez des règles sur tous les champs : réalisateur, acteur, note, année, tag…"
++    "RuleOpenHint": "Combinez des règles sur tous les champs : réalisateur, acteur, note, année, tag…",
++    "RatingSort": "Note : {0}",
++    "RatingsCollecting": "Collecte des notes, la première fois seulement : {0}",
++    "RatingsMissing": "Ces notes n’ont pas pu être lues sur le serveur",
++    "DeleteCollectionsCount": "Supprimer {0} collections…",
++    "DeleteCollectionsConfirm": "Supprimer {0} ? Les films restent dans votre bibliothèque.",
++    "DeleteCollectionsYes": "Supprimer",
++    "CollectionsDeleted": "Collections supprimées : {0}",
++    "CollectionsNotDeleted": "Les collections n’ont pas pu être supprimées",
++    "ClearFilters": "Effacer les filtres",
++    "ResumeMinimum": "Reprendre la lecture : durée minimale",
++    "ResumeMinimumDescription": "Un film n’apparaît dans Reprendre la lecture qu’une fois regardé jusqu’à ce point. Les épisodes apparaissent toujours.",
++    "ResumeMinimumOff": "Sans minimum",
++    "PreviousTitle": "Précédent dans la liste",
++    "NextTitle": "Suivant dans la liste",
++    "ReceiverThroughTv": "Ampli relié par la TV (ARC)",
++    "ReceiverThroughTvDescription": "Pour une TV qui ne transmet à l’ampli que la stéréo et le Dolby Digital. Le son surround dans un autre format est converti en Dolby Digital 5.1 par le serveur ; l’image n’est pas modifiée."
  }
 diff --git a/src/pages/DetailsPage.js b/src/pages/DetailsPage.js
-index d1bdae77..74ea2b9e 100644
+index d1bdae77..636ea0b4 100644
 --- a/src/pages/DetailsPage.js
 +++ b/src/pages/DetailsPage.js
-@@ -32,6 +32,7 @@ import MediaInfoModal from '../components/MediaInfoModal.js';
+@@ -32,6 +32,8 @@ import MediaInfoModal from '../components/MediaInfoModal.js';
  import TrailerDialog from '../components/TrailerDialog.js';
  import { TrailerPlayer } from '../components/TrailerPlayer.js';
  import AddToTargetModal from '../components/AddToTargetModal.js';
 +import CollectionModal from '../components/CollectionModal.js';
++import { loadAllIds } from '../utils/LocalItemQuery.js';
  import DescriptionModal from '../components/DescriptionModal.js';
  import { RichMetadataTable } from '../components/RichMetadataTable.js';
  
-@@ -68,6 +69,12 @@ import {
+@@ -68,6 +70,12 @@ import {
  } from '../utils/Utils.js';
  import { animeMarkerService } from '../utils/AnimeMarkerService.js';
  
@@ -2185,7 +2314,23 @@ index d1bdae77..74ea2b9e 100644
  const log = logger.create('DetailsPage');
  
  class DetailsPage extends Page {
-@@ -279,6 +286,10 @@ class DetailsPage extends Page {
+@@ -232,6 +240,15 @@ class DetailsPage extends Page {
+                 
+                 <!-- Scrollable Content -->
+                 <div class="details-content page-content">
++                    <!-- Previous and next in the list this page was opened from -->
++                    <div class="list-nav hidden" id="list-nav">
++                        <button class="hero-arrow list-nav-btn" data-step="-1" tabindex="0" aria-label="${i18n.t('PreviousTitle')}">
++                            <svg viewBox="0 0 24 24" width="36" height="36"><path fill="currentColor" d="M15.41 16.59L10.83 12l4.58-4.59L14 6l-6 6 6 6 1.41-1.41z"/></svg>
++                        </button>
++                        <button class="hero-arrow list-nav-btn" data-step="1" tabindex="0" aria-label="${i18n.t('NextTitle')}">
++                            <svg viewBox="0 0 24 24" width="36" height="36"><path fill="currentColor" d="M8.59 16.59L13.17 12 8.59 7.41 10 6l6 6-6 6-1.41-1.41z"/></svg>
++                        </button>
++                    </div>
+ 
+ 
+ 
+@@ -279,6 +296,10 @@ class DetailsPage extends Page {
                                  <button class="btn btn-icon watched-btn" tabindex="0" aria-label="${i18n.t('MarkWatched')}" data-tooltip="${i18n.t('MarkWatched')}">
                                      ${detailsIcons.watchedOutline}
                                  </button>
@@ -2196,7 +2341,15 @@ index d1bdae77..74ea2b9e 100644
                                  <!-- Favorite Button Injected Here -->
                                  <button class="btn btn-icon audio-btn" tabindex="0" aria-label="${i18n.t('AudioTracks')}" data-tooltip="${i18n.t('AudioTracks')}">
                                      ${detailsIcons.audio}
-@@ -675,6 +686,13 @@ class DetailsPage extends Page {
+@@ -553,6 +574,7 @@ class DetailsPage extends Page {
+             // Mark the page as rendered, fulfilling the Promise for NavigationState
+             // to restore scroll/focus natively
+             this.markReady();
++            void this._setupListNav();
+ 
+             // Notify App once the post-render frame settles so deferred player
+             // chunk prewarming waits until all secondary rows have mounted.
+@@ -675,6 +697,13 @@ class DetailsPage extends Page {
              watchedBtn.addEventListener('click', (e) => handleActivate(e, () => this._toggleWatched()));
          }
  
@@ -2210,7 +2363,7 @@ index d1bdae77..74ea2b9e 100644
          // Reset button
          const resetBtn = this.$('.reset-btn');
          if (resetBtn) {
-@@ -1144,6 +1162,14 @@ class DetailsPage extends Page {
+@@ -1144,6 +1173,14 @@ class DetailsPage extends Page {
              const item = await api.getItem(this._itemId, {
                  Fields: requestedFields.join(',')
              });
@@ -2225,7 +2378,97 @@ index d1bdae77..74ea2b9e 100644
              this._item = item;
  
              // Reconcile with authoritative client state if server database commit is still in flight
-@@ -6521,8 +6547,8 @@ class DetailsPage extends Page {
+@@ -2158,9 +2195,89 @@ class DetailsPage extends Page {
+             focusManager.register(sectionName, config.container, config);
+         }
+ 
++        this._linkListNav();
+         log.debug('Navigation chain rebuilt after DOM ready');
+     }
+ 
++    // ========================================================================
++    // Previous and next in the list
++    // ========================================================================
++    // The library page leaves its list behind when a title is opened. The arrows
++    // replace this page, so Back still returns to the list.
++    // ========================================================================
++
++    async _setupListNav() {
++        const nav = this.$('#list-nav');
++        const list = state.get('details:list');
++        if (!nav || !list || list.current !== this._itemId) return;
++        nav.addEventListener('click', (e) => {
++            const btn = e.target.closest('.list-nav-btn');
++            if (btn) this._stepInList(Number(btn.dataset.step));
++        });
++        this.registerFocusSection('details-list-nav', nav, {
++            orientation: 'horizontal',
++            selector: '.list-nav-btn:not(.hidden)',
++            leaveDown: 'details-actions',
++            leaveLeft: 'sidebar'
++        });
++        this._updateListNav();
++
++        // At the end of what was loaded, look up the rest of the list
++        const at = list.ids.indexOf(this._itemId);
++        const isAtEdge = at <= 0 || at >= list.ids.length - 1;
++        if (!isAtEdge || !list.params || list.ids.length >= list.total) return;
++        try {
++            const ids = await loadAllIds(api, list.params);
++            if (ids.includes(this._itemId)) list.ids = ids;
++            // Never ask twice for the same list
++            list.params = null;
++            if (!this._isDestroyed) this._updateListNav();
++        } catch (error) {
++            log.warn('Could not load the rest of the list', error);
++        }
++    }
++
++    _updateListNav() {
++        const nav = this.$('#list-nav');
++        const list = state.get('details:list');
++        if (!nav || !list) return;
++        const at = list.ids.indexOf(this._itemId);
++        nav.querySelectorAll('.list-nav-btn').forEach((btn) => {
++            btn.classList.toggle('hidden', at < 0 || !list.ids[at + Number(btn.dataset.step)]);
++        });
++        nav.classList.toggle('hidden', !nav.querySelector('.list-nav-btn:not(.hidden)'));
++        focusManager.invalidateCache('details-list-nav');
++        this._linkListNav();
++
++        // Stay on the arrow that was just used
++        const step = list.step;
++        if (!step || nav.classList.contains('hidden')) return;
++        list.step = 0;
++        const btn =
++            nav.querySelector(`.list-nav-btn[data-step="${step}"]:not(.hidden)`) ||
++            nav.querySelector('.list-nav-btn:not(.hidden)');
++        focusManager.setActiveSection('details-list-nav', false);
++        focusManager.focusElement(btn);
++    }
++
++    /** Up from the buttons goes to the arrows, when there are any. */
++    _linkListNav() {
++        const nav = this.$('#list-nav');
++        const config = focusManager.getSectionConfig('details-actions');
++        if (!nav || !config || nav.classList.contains('hidden')) return;
++        config.leaveUp = 'details-list-nav';
++    }
++
++    _stepInList(step) {
++        const list = state.get('details:list');
++        const next = list?.ids[list.ids.indexOf(this._itemId) + step];
++        if (!next) return;
++        list.current = next;
++        list.step = step;
++        list.moved = true;
++        router.navigate(`/details/${next}`, { replace: true });
++    }
++
+     async _loadCollectionItems() {
+         log.info('Loading collection items for:', this._itemId);
+ 
+@@ -6521,8 +6638,8 @@ class DetailsPage extends Page {
                  options.push({ id: 'add-to-playlist', label: i18n.t('AddToPlaylist') });
  
                  // Server collection creation/addition (Admin privilege required)
@@ -2236,7 +2479,7 @@ index d1bdae77..74ea2b9e 100644
                  }
              }
  
-@@ -6785,22 +6811,28 @@ class DetailsPage extends Page {
+@@ -6785,22 +6902,28 @@ class DetailsPage extends Page {
                          fromMoreOptions: true,
                          oldOnBack: oldOnBack
                      });
@@ -2275,7 +2518,7 @@ index d1bdae77..74ea2b9e 100644
                          prevFocus: this._prevFocus,
                          prevSection: this._prevSection,
                          fromMoreOptions: true,
-@@ -7660,10 +7692,79 @@ class DetailsPage extends Page {
+@@ -7660,10 +7783,79 @@ class DetailsPage extends Page {
  
      // ============================================================================
  
@@ -2356,7 +2599,7 @@ index d1bdae77..74ea2b9e 100644
          if (this._favBtn) {
              this._favBtn.destroy();
 diff --git a/src/pages/LibraryPage.js b/src/pages/LibraryPage.js
-index 7727c18e..8db208f7 100644
+index 7727c18e..193dcf26 100644
 --- a/src/pages/LibraryPage.js
 +++ b/src/pages/LibraryPage.js
 @@ -9,6 +9,7 @@
@@ -2367,7 +2610,7 @@ index 7727c18e..8db208f7 100644
  
  import Page from './Page.js';
  import { api } from '../api/index.js';
-@@ -27,6 +28,17 @@ import { platformInfo } from '../utils/PlatformInfo.js';
+@@ -27,6 +28,19 @@ import { platformInfo } from '../utils/PlatformInfo.js';
  import { logger } from '../utils/Logger.js';
  import { i18n } from '../utils/i18n.js';
  import { sortByLabel } from '../utils/TextCollation.js';
@@ -2379,13 +2622,15 @@ index 7727c18e..8db208f7 100644
 +    simplify
 +} from '../utils/LocalItemQuery.js';
 +import CollectionModal, { changeCollection } from '../components/CollectionModal.js';
++import { RATING_SORT, isRatingSort, onRatingsProgress, ratingName, ratingSources } from '../utils/RatingsIndex.js';
++import { completeRules } from '../utils/AdvancedFilter.js';
 +import AdvancedFilterModal, { summarize } from '../components/AdvancedFilterModal.js';
 +import { escapeHtml } from '../utils/Utils.js';
 +import { toast } from '../ui/Toast.js';
  import { state } from '../core/StateManager.js';
  import { storage } from '../utils/StorageService.js';
  import { eventBus } from '../core/EventBus.js';
-@@ -44,6 +56,18 @@ import {
+@@ -44,6 +58,18 @@ import {
  
  const log = logger.create('Library');
  
@@ -2404,10 +2649,20 @@ index 7727c18e..8db208f7 100644
  // _gridScrollTop marker: a scroll happened, read the position when it is needed
  const GRID_SCROLL_READ_LATER = -1;
  
-@@ -200,6 +224,22 @@ class LibraryPage extends Page {
+@@ -199,6 +225,31 @@ class LibraryPage extends Page {
+                                         </svg>
                                      </span> 
                                      <span class="control-btn-text" data-i18n="Filter">Filter</span>
-                                 </button>
++                                    <span class="filter-count hidden" id="filter-count"></span>
++                                </button>
++                                <button class="control-btn" id="btn-quick-reset" tabindex="0" style="display: none;">
++                                    <span class="icon">
++                                        <svg viewBox="0 0 24 24" fill="none" class="control-svg">
++                                            <path d="M18 6L6 18M6 6l12 12" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
++                                        </svg>
++                                    </span> 
++                                    <span class="control-btn-text">${i18n.t('ClearFilters')}</span>
++                                </button>
 +                                <button class="control-btn" id="btn-search-title" tabindex="0" style="display: none;">
 +                                    <span class="icon">
 +                                        <svg viewBox="0 0 24 24" fill="none" class="control-svg">
@@ -2423,35 +2678,38 @@ index 7727c18e..8db208f7 100644
 +                                        </svg>
 +                                    </span>
 +                                    <span class="control-btn-text">${i18n.t('SelectTitles')}</span>
-+                                </button>
+                                 </button>
                                  <!-- View Mode Toggle -->
                                  <button class="control-btn btn-view-mode" id="btn-view-mode" tabindex="0">
-                                     <span class="icon">
-@@ -212,6 +252,14 @@ class LibraryPage extends Page {
+@@ -212,13 +263,13 @@ class LibraryPage extends Page {
                                      </span>
                                      <span class="control-btn-text" data-i18n="ViewMode">View</span>
                                  </button>
+-                                <button class="control-btn" id="btn-quick-reset" tabindex="0" style="display: none;">
 +                                <button class="control-btn" id="btn-collection-info" tabindex="0" style="display: none;">
-+                                    <span class="icon">
-+                                        <svg viewBox="0 0 24 24" fill="none" class="control-svg">
-+                                            <path d="M12 16v-4M12 8h.01M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-+                                        </svg>
-+                                    </span>
-+                                    <span class="control-btn-text">${i18n.t('CollectionInfo')}</span>
-+                                </button>
-                                 <button class="control-btn" id="btn-quick-reset" tabindex="0" style="display: none;">
                                      <span class="icon">
                                          <svg viewBox="0 0 24 24" fill="none" class="control-svg">
-@@ -298,6 +346,8 @@ class LibraryPage extends Page {
+-                                            <path d="M18 6L6 18M6 6l12 12" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
++                                            <path d="M12 16v-4M12 8h.01M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                                         </svg>
+-                                    </span> 
+-                                    <span class="control-btn-text" data-i18n="Reset">Reset</span>
++                                    </span>
++                                    <span class="control-btn-text">${i18n.t('CollectionInfo')}</span>
+                                 </button>
+                                 <button class="control-btn" id="btn-prev-top" tabindex="0">
+                                     <span class="icon">
+@@ -298,6 +349,9 @@ class LibraryPage extends Page {
                      </footer>
                  </div>
  
 +                <div class="pick-bar hidden" id="pick-bar"></div>
++                <div class="pick-bar hidden" id="ratings-bar"></div>
 +
                  <!-- Modal Overlay -->
                  <div class="modal-overlay" id="modal-overlay" aria-hidden="true">
                      <!-- Dynamic Content -->
-@@ -392,7 +442,7 @@ class LibraryPage extends Page {
+@@ -392,7 +446,7 @@ class LibraryPage extends Page {
              const isSeerr = this.state.libraryId === 'seerr' || this.state.libraryInfo?.CollectionType === 'seerr';
              const savedThumbCols = parseInt(
                  storage.getItem(
@@ -2460,7 +2718,14 @@ index 7727c18e..8db208f7 100644
                  ),
                  10
              );
-@@ -1075,9 +1125,161 @@ class LibraryPage extends Page {
+@@ -1069,15 +1123,214 @@ class LibraryPage extends Page {
+         const overlay = this.$('#modal-overlay');
+         if (overlay && overlay.classList.contains('visible')) {
+             if (overlay.querySelector('.filter-modal')) {
+-                this._closeFilterModal();
++                this._finishFilterModal(true);
+             } else {
+                 this._closeModal();
              }
              return true;
          }
@@ -2496,7 +2761,10 @@ index 7727c18e..8db208f7 100644
 +
 +    _togglePick(card) {
 +        const id = card.dataset.itemId;
-+        if (!['Movie', 'Series', 'Video', 'Episode'].includes(card.dataset.type)) return;
++        if (this._isCollectionList()) {
++            // A folder only exists on screen: its collections are picked inside it
++            if (card.dataset.type !== 'BoxSet' || id.startsWith(FOLDER_PREFIX)) return;
++        } else if (!['Movie', 'Series', 'Video', 'Episode'].includes(card.dataset.type)) return;
 +        if (this._picked.has(id)) this._picked.delete(id);
 +        else this._picked.add(id);
 +        this._updatePicked();
@@ -2537,13 +2805,17 @@ index 7727c18e..8db208f7 100644
 +        const name = this.state.libraryInfo?.Name || '';
 +        const total = this.state.totalRecordCount || 0;
 +        const options = [];
-+        if (count > 0) {
++        const isCollectionList = this._isCollectionList();
++        if (count > 0 && isCollectionList) {
++            options.push({ value: 'delete', label: i18n.t('DeleteCollectionsCount', [count]) });
++        } else if (count > 0) {
 +            options.push({ value: 'add', label: i18n.t('AddSelectedToCollection') });
 +            if (this.state.isCollection) {
 +                options.push({ value: 'remove', label: escapeHtml(i18n.t('RemoveSelectedFrom', [name])) });
 +            }
 +        }
-+        if (total > 0 && this._lastFetchContext?.params) {
++        // Collections are deleted for good, so there is no shortcut to pick them all
++        if (total > 0 && this._lastFetchContext?.params && !isCollectionList) {
 +            options.push({ value: 'all', label: i18n.t('SelectAllResults', [total]) });
 +        }
 +        if (count > 0) options.push({ value: 'clear', label: i18n.t('ClearSelection') });
@@ -2552,6 +2824,10 @@ index 7727c18e..8db208f7 100644
 +        this._renderModal(i18n.t('SelectedCount', [count]), options, (choice) => {
 +            if (choice === 'remove') {
 +                this._confirmRemovePicked(name);
++                return;
++            }
++            if (choice === 'delete') {
++                this._confirmDeletePicked();
 +                return;
 +            }
 +            this._closeModal();
@@ -2585,6 +2861,42 @@ index 7727c18e..8db208f7 100644
 +                if (done) this._stopPicking();
 +            }
 +        });
++    }
++
++    _confirmDeletePicked() {
++        const ids = Array.from(this._picked);
++        const names = (this.state.items || [])
++            .filter((item) => this._picked.has(item.Id))
++            .map((item) => `“${item.Name}”`);
++        const shown = names.length === ids.length && names.length <= 6 ? names.join(', ') : String(ids.length);
++        this._renderModal(
++            escapeHtml(i18n.t('DeleteCollectionsConfirm', [shown])),
++            [
++                { value: 'no', label: i18n.t('ButtonCancel') },
++                { value: 'yes', label: i18n.t('DeleteCollectionsYes') }
++            ],
++            async (choice) => {
++                this._closeModal();
++                if (choice !== 'yes') return;
++                this.setLoading(true);
++                try {
++                    await api.deleteCollections(ids);
++                    toast.show(i18n.t('CollectionsDeleted', [ids.length]), 3000);
++                    this._stopPicking();
++                } catch (error) {
++                    log.error('Failed to delete the collections', error);
++                    toast.show(i18n.t('CollectionsNotDeleted'));
++                }
++                state.clearByPrefix('library:state:');
++                state.clearByPrefix('details:collections:');
++                this.state.startIndex = 0;
++                await this._loadItems();
++                this.setLoading(false);
++                if (this._isDestroyed) return;
++                const target = this.$('#library-grid .media-card') || this.$('#btn-select');
++                if (target) focusManager.focusElement(target);
++            }
++        );
 +    }
 +
 +    _confirmRemovePicked(name) {
@@ -2622,20 +2934,32 @@ index 7727c18e..8db208f7 100644
      _setupFocus() {
          // Clear stale focus memory from previously viewed libraries since all
          // library instances share section names like 'library-grid'
-@@ -1138,6 +1340,12 @@ class LibraryPage extends Page {
+@@ -1138,7 +1391,23 @@ class LibraryPage extends Page {
          this.$('#btn-sort')?.addEventListener('click', this._handleSort.bind(this));
          this.$('#btn-filter')?.addEventListener('click', this._handleFilter.bind(this));
          this.$('#btn-view-mode')?.addEventListener('click', this._handleViewMode.bind(this));
+-        this.$('#btn-quick-reset')?.addEventListener('click', this._handleResetFilters.bind(this));
 +        this.$('#btn-search-title')?.addEventListener('click', this._handleSearch.bind(this));
 +        this.$('#btn-select')?.addEventListener('click', this._handleSelect.bind(this));
++        this._stopRatingsProgress = onRatingsProgress((done, total) => {
++            const bar = this.$('#ratings-bar');
++            if (!bar) return;
++            bar.textContent = i18n.t('RatingsCollecting', [`${Math.floor((done * 100) / total)} %`]);
++            bar.classList.toggle('hidden', done >= total);
++        });
 +        this.$('#btn-collection-info')?.addEventListener('click', () => {
 +            this._saveState('library-controls', 'btn-collection-info');
 +            router.navigate(`/details/${this.state.libraryId}?view=info`);
 +        });
-         this.$('#btn-quick-reset')?.addEventListener('click', this._handleResetFilters.bind(this));
++        this.$('#btn-quick-reset')?.addEventListener('click', () => {
++            // This button is about to disappear
++            focusManager.focusElement(this.$(this._isCollectionList() ? '#btn-search-title' : '#btn-filter'));
++            this._handleResetFilters();
++        });
          this.$('#alpha-picker')?.addEventListener('click', this._handleAlphaClick.bind(this));
  
-@@ -1191,9 +1399,9 @@ class LibraryPage extends Page {
+         // Listen for dynamic alphabet selector position updates from settings
+@@ -1191,9 +1460,9 @@ class LibraryPage extends Page {
                  const isTabSpecific = Boolean(this.state.viewType && this.state.viewType !== 'Items');
                  const isSeerr = this.state.libraryId === 'seerr' || this.state.libraryInfo?.CollectionType === 'seerr';
                  const tabStorageKey = isTabSpecific
@@ -2647,7 +2971,18 @@ index 7727c18e..8db208f7 100644
                  const hasCustomViewMode = Boolean(
                      (tabStorageKey && storage.getItem(tabStorageKey)) || storage.getItem(libStorageKey)
                  );
-@@ -1284,6 +1492,12 @@ class LibraryPage extends Page {
+@@ -1249,7 +1518,9 @@ class LibraryPage extends Page {
+ 
+         // Modal Overlay Close
+         this.$('#modal-overlay')?.addEventListener('click', (e) => {
+-            if (e.target.id === 'modal-overlay') this._closeModal();
++            if (e.target.id !== 'modal-overlay') return;
++            if (e.target.querySelector('.filter-modal')) this._finishFilterModal(true);
++            else this._closeModal();
+         });
+ 
+         // Horizontal Rows / Grid Content Selection
+@@ -1284,6 +1555,12 @@ class LibraryPage extends Page {
                      return;
                  }
  
@@ -2660,7 +2995,39 @@ index 7727c18e..8db208f7 100644
                  if (card.dataset.itemId) {
                      const now = Date.now();
                      if (now - lastActivateTime < 400) return;
-@@ -1319,6 +1533,7 @@ class LibraryPage extends Page {
+@@ -1304,6 +1581,7 @@ class LibraryPage extends Page {
+                     }
+ 
+                     this._saveState(sectionId, itemId);
++                    if (gridAncestor && ['Movie', 'Series'].includes(card.dataset.type)) this._shareList(itemId);
+ 
+                     // Re-use logic from _handleGridClick or centralize it
+                     this._handleGridClick(e, card);
+@@ -1316,9 +1594,31 @@ class LibraryPage extends Page {
+         }
+     }
+ 
++    /** The list on screen, for the previous and next arrows of the film page. */
++    _shareList(itemId) {
++        const params = this._lastFetchContext?.params;
++        state.set('details:list', {
++            current: itemId,
++            ids: (this.state.items || []).filter((item) => ['Movie', 'Series'].includes(item?.Type)).map((i) => i.Id),
++            total: this.state.totalRecordCount || 0,
++            // A random order cannot be asked again, so then only what was loaded counts
++            params: params && !String(params.SortBy || '').startsWith('Random') ? params : null
++        });
++    }
++
++    /** After browsing with the arrows, the last film seen has the focus here. */
++    _focusLastSeen() {
++        const list = state.get('details:list');
++        if (!list?.moved) return;
++        list.moved = false;
++        const card = this.$(`#library-grid .media-card[data-item-id="${list.current}"]`);
++        if (card) this._resumeFocus = card;
++    }
++
      _getCacheKey() {
          const parts = [`library:state:${this.params.id}`];
          if (this.params.parentId) parts.push(`parent:${this.params.parentId}`);
@@ -2668,7 +3035,14 @@ index 7727c18e..8db208f7 100644
          if (this.params.includeItemTypes) parts.push(`types:${this.params.includeItemTypes}`);
          if (this.params.genreId) parts.push(`genre:${this.params.genreId}`);
          if (this.params.studioId) parts.push(`studio:${this.params.studioId}`);
-@@ -1419,9 +1634,7 @@ class LibraryPage extends Page {
+@@ -1413,15 +1713,14 @@ class LibraryPage extends Page {
+ 
+     onResume() {
+         this._stopWatchingWhileHidden();
++        this._focusLastSeen();
+ 
+         const userDataChanges =
+             this._pendingUserDataChanges && this._pendingUserDataChanges.size > 0
                  ? new Map(this._pendingUserDataChanges)
                  : null;
          const metadataIds =
@@ -2679,7 +3053,15 @@ index 7727c18e..8db208f7 100644
          const metadataAll = this._pendingMetadataAll;
  
          this._pendingUserDataChanges = new Map();
-@@ -1847,6 +2060,9 @@ class LibraryPage extends Page {
+@@ -1741,6 +2040,7 @@ class LibraryPage extends Page {
+             this._onAppVisible = null;
+         }
+ 
++        this._stopRatingsProgress?.();
+         this.$('#library-tabs')?.removeEventListener('click', this._onTabClick);
+         this.$('#alpha-picker')?.removeEventListener('click', this._onAlphaClick);
+ 
+@@ -1847,6 +2147,9 @@ class LibraryPage extends Page {
                  }
              }
  
@@ -2689,7 +3071,7 @@ index 7727c18e..8db208f7 100644
              // Identify media collections that must NEVER be misidentified as game libraries
              const isMediaCol =
                  item.CollectionType === 'homevideos' ||
-@@ -1905,7 +2121,11 @@ class LibraryPage extends Page {
+@@ -1905,7 +2208,11 @@ class LibraryPage extends Page {
                              (item.Type === 'CollectionFolder' || item.Type === 'UserView' || item.Type === 'Folder'))));
  
              this.state.libraryInfo = item;
@@ -2702,7 +3084,16 @@ index 7727c18e..8db208f7 100644
  
              // =========================================================================
              // FAVORITES TITLE DECORATION (FETCH)
-@@ -2307,15 +2527,18 @@ class LibraryPage extends Page {
+@@ -2243,7 +2550,7 @@ class LibraryPage extends Page {
+ 
+             // Apply Advanced Filters
+             if (this.state.filters) {
+-                const f = this.state.filters;
++                const f = this._shownFilters();
+                 const filtersParam = [];
+ 
+                 // Boolean Filters that map to 'Filters' param
+@@ -2307,15 +2614,18 @@ class LibraryPage extends Page {
                  }
                  if (f.Tags) {
                      // Pipe-delimited tag names as expected by Jellyfin's PipeDelimitedCollectionModelBinder
@@ -2724,7 +3115,7 @@ index 7727c18e..8db208f7 100644
                  // Jellyfin 12+ Audio & Subtitle Language track filters (Comma-delimited collection binder)
                  if (f.AudioLanguages) params.AudioLanguages = f.AudioLanguages;
                  if (f.SubtitleLanguages) params.SubtitleLanguages = f.SubtitleLanguages;
-@@ -2342,6 +2565,9 @@ class LibraryPage extends Page {
+@@ -2342,6 +2652,9 @@ class LibraryPage extends Page {
                          // At root folder level: leave IncludeItemTypes empty to return console Folders
                          params.IncludeItemTypes = '';
                      }
@@ -2734,7 +3125,7 @@ index 7727c18e..8db208f7 100644
                  } else if (this.state.libraryInfo?.CollectionType === 'books') {
                      params.IncludeItemTypes = 'Book';
                  } else if (this.state.libraryInfo?.CollectionType === 'tvshows') {
-@@ -2355,6 +2581,7 @@ class LibraryPage extends Page {
+@@ -2355,6 +2668,7 @@ class LibraryPage extends Page {
                      params.IncludeItemTypes =
                          this.state.libraryInfo.CollectionType === 'boxsets' ? 'BoxSet' : 'Playlist';
                      params.Recursive = true;
@@ -2742,15 +3133,32 @@ index 7727c18e..8db208f7 100644
                  } else if (this.state.libraryInfo?.CollectionType === 'music' && !this.params.genreId) {
                      // For standard Item fetches in Music libraries without specific subview filters like genre
                      params.IncludeItemTypes = 'MusicAlbum';
-@@ -2800,6 +3027,7 @@ class LibraryPage extends Page {
+@@ -2800,6 +3114,8 @@ class LibraryPage extends Page {
              } else if (viewType === 'Collections') {
                  params.IncludeItemTypes = 'BoxSet';
                  params.Recursive = true;
++                if (isRatingSort(params.SortBy)) params.SortBy = 'SortName';
 +                this._applyCollectionFolders(params);
                  result = await api.getItems(params);
              } else if (viewType === 'Albums') {
                  params.IncludeItemTypes = 'MusicAlbum';
-@@ -3019,10 +3247,8 @@ class LibraryPage extends Page {
+@@ -2879,6 +3195,15 @@ class LibraryPage extends Page {
+             }
+         } catch (e) {
+             log.error('Failed to load items', e);
++            if (isRatingSort(this.state.sortBy)) {
++                // Without the ratings, at least show the titles
++                toast.show(i18n.t('RatingsMissing'));
++                this.state.sortBy = 'SortName';
++                this.state.sortOrder = 'Ascending';
++                storage.setItem(`pref:library:sortBy:${this._prefId()}`, 'SortName');
++                storage.setItem(`pref:library:sortOrder:${this._prefId()}`, 'Ascending');
++                return this._loadItems();
++            }
+             // Clear pending navigation state so the spinner is never trapped waiting for focus
+             this._pendingNavState = null;
+             const gridEl = this.$('#library-grid');
+@@ -3019,10 +3344,8 @@ class LibraryPage extends Page {
           * =====================================================================
           */
          const isTabSpecific = Boolean(this.state.viewType && this.state.viewType !== 'Items');
@@ -2763,7 +3171,7 @@ index 7727c18e..8db208f7 100644
  
          // ---------------------------------------------------------------------
          // 1. Resolve Active View Mode
-@@ -3073,20 +3299,18 @@ class LibraryPage extends Page {
+@@ -3073,20 +3396,18 @@ class LibraryPage extends Page {
           * custom column counts selected for this viewMode.
           * =========================================================================
           */
@@ -2788,7 +3196,7 @@ index 7727c18e..8db208f7 100644
          const savedCols = parseInt((tabColsKey && storage.getItem(tabColsKey)) || storage.getItem(colsKey), 10);
          this.state.gridColumns = !isNaN(savedCols) ? savedCols : this._getDefaultColumnsForMode(effectiveMode);
      }
-@@ -3097,8 +3321,8 @@ class LibraryPage extends Page {
+@@ -3097,8 +3418,8 @@ class LibraryPage extends Page {
          }
  
          const isSeerr = this.state.libraryId === 'seerr' || this.state.libraryInfo?.CollectionType === 'seerr';
@@ -2799,7 +3207,7 @@ index 7727c18e..8db208f7 100644
  
          const savedSortBy = storage.getItem(sortByKey);
          const savedSortOrder = storage.getItem(sortOrderKey);
-@@ -3126,7 +3350,33 @@ class LibraryPage extends Page {
+@@ -3126,7 +3447,51 @@ class LibraryPage extends Page {
       * Preserving filter preferences ensures a personalized and streamlined
       * navigation experience across sessions, conforming to state-preservation
       */
@@ -2810,7 +3218,25 @@ index 7727c18e..8db208f7 100644
 +    _applyCollectionFolders(params) {
 +        if (params.IncludeItemTypes !== 'BoxSet') return;
 +        if (this.params.folder) params.CollectionFolders = this.params.folder;
-+        else if (Object.keys(this.state.filters || {}).length === 0) params.CollectionFolders = '*';
++        else if (Object.keys(this._shownFilters()).length === 0) params.CollectionFolders = '*';
++    }
++
++    /** Is this a list of collections: the Collections library, a folder, or the tab in Movies? */
++    _isCollectionList() {
++        return (
++            this.state.viewType === 'Collections' ||
++            (this.state.libraryInfo?.CollectionType === 'boxsets' && !this._isSubView())
++        );
++    }
++
++    /**
++     * The filters that count for the current tab. Filters for films would hide
++     * every collection, so a list of collections only follows its name search.
++     */
++    _shownFilters() {
++        const filters = this.state.filters || {};
++        if (!this._isCollectionList()) return filters;
++        return filters.TitleContains ? { TitleContains: filters.TitleContains } : {};
 +    }
 +
 +    /** Collections share one set of view and sort preferences; libraries keep their own. */
@@ -2833,7 +3259,7 @@ index 7727c18e..8db208f7 100644
          // Skip sub-views (genre, studio, tag pages, etc.) to prevent overriding
          // their specific query parameters with the general library filters.
          // Also skip when filters are explicitly supplied by route parameters
-@@ -3247,6 +3497,8 @@ class LibraryPage extends Page {
+@@ -3247,6 +3612,8 @@ class LibraryPage extends Page {
          if (
              collectionType === 'boxsets' ||
              collectionType === 'playlists' ||
@@ -2842,7 +3268,7 @@ index 7727c18e..8db208f7 100644
              this.state.isFolderLibrary ||
              this._isSubView()
          ) {
-@@ -3436,6 +3688,7 @@ class LibraryPage extends Page {
+@@ -3436,6 +3803,7 @@ class LibraryPage extends Page {
          const isPlaylist = collectionType === 'playlists';
          await Promise.all(
              items.map(async (item) => {
@@ -2850,7 +3276,18 @@ index 7727c18e..8db208f7 100644
                  try {
                      let innerItems;
                      if (isPlaylist) {
-@@ -4372,6 +4625,8 @@ class LibraryPage extends Page {
+@@ -3976,7 +4344,9 @@ class LibraryPage extends Page {
+         const isMusicMain =
+             collectionType === 'music' &&
+             (viewType === 'Albums' || viewType === 'Artists' || viewType === 'AlbumArtists' || viewType === 'Songs');
+-        const isCollections = (collectionType === 'boxsets' || collectionType === 'playlists') && viewType === 'Items';
++        const isCollections =
++            viewType === 'Collections' ||
++            ((collectionType === 'boxsets' || collectionType === 'playlists') && viewType === 'Items');
+         const isFolderMain = this.state.isFolderLibrary && viewType === 'Items';
+         const isEpisodes = viewType === 'Episodes';
+         const isAlphaVisible =
+@@ -4372,6 +4742,8 @@ class LibraryPage extends Page {
          if (!newCards || !newCards.length) return;
  
          this._applyUltraLegacyCardWidths(newCards);
@@ -2859,7 +3296,20 @@ index 7727c18e..8db208f7 100644
  
          /*
           * Iterate through all newly inserted card elements and connect them
-@@ -6564,6 +6819,18 @@ class LibraryPage extends Page {
+@@ -5552,6 +5924,12 @@ class LibraryPage extends Page {
+ 
+         this.state.viewType = newType;
+         this.state.startIndex = 0; // Reset pagination
++        // The name search of the Collections tab ends with it
++        if (this.state.filters?.TitleContains) {
++            this.state.filters = { ...this.state.filters };
++            delete this.state.filters.TitleContains;
++        }
++        this._stopPicking();
+         this.state.nameStartsWith = null; // Reset Alpha Picker
+ 
+         // --------------------------------------------------------------------
+@@ -6564,6 +6942,18 @@ class LibraryPage extends Page {
          const itemId = card.dataset.itemId;
          if (!itemId) return;
  
@@ -2878,7 +3328,7 @@ index 7727c18e..8db208f7 100644
          // Special handling for Seerr items: navigate to SeerrDetailsPage
          if (card.dataset.mediaType && card.dataset.tmdbId) {
              log.info('Navigating to Seerr details:', card.dataset.mediaType, card.dataset.tmdbId);
-@@ -6774,7 +7041,14 @@ class LibraryPage extends Page {
+@@ -6774,7 +7164,14 @@ class LibraryPage extends Page {
                  params.NameStartsWith = this.state.nameStartsWith;
              }
  
@@ -2894,10 +3344,28 @@ index 7727c18e..8db208f7 100644
  
              if (result.Items && result.Items.length > 0) {
                  const item = result.Items[0];
-@@ -6803,6 +7077,13 @@ class LibraryPage extends Page {
+@@ -6799,10 +7196,30 @@ class LibraryPage extends Page {
+         // Quick Reset button visibility based on filters
+         const btnReset = this.$('#btn-quick-reset');
+         if (btnReset) {
+-            const hasFilters = this.state.filters && Object.keys(this.state.filters).length > 0;
++            const hasFilters = Object.keys(this._shownFilters()).length > 0;
              btnReset.style.display = hasFilters ? '' : 'none';
          }
  
++        // The Filter button shows that it is in use, and how many filters are active
++        const shown = this._shownFilters();
++        const active = Object.keys(shown).reduce(
++            (count, key) => count + (key === 'Rules' ? completeRules(shown.Rules).length : 1),
++            0
++        );
++        this.$('#btn-filter')?.classList.toggle('filter-on', active > 0);
++        const countBadge = this.$('#filter-count');
++        if (countBadge) {
++            countBadge.textContent = active || '';
++            countBadge.classList.toggle('hidden', !active);
++        }
++
 +        // Show what is being searched for on the button itself
 +        const searchText = this.$('#btn-search-title .control-btn-text');
 +        if (searchText) {
@@ -2908,7 +3376,16 @@ index 7727c18e..8db208f7 100644
          // Invalidate FocusManager cache so it re-queries the visible elements in the section
          focusManager.invalidateCache('library-controls');
      }
-@@ -6909,7 +7190,7 @@ class LibraryPage extends Page {
+@@ -6838,7 +7255,7 @@ class LibraryPage extends Page {
+         this._loadItems();
+     }
+ 
+-    _handleSort() {
++    async _handleSort() {
+         const isSeerr = this.state.libraryId === 'seerr' || this.state.libraryInfo?.CollectionType === 'seerr';
+ 
+         if (isSeerr) {
+@@ -6909,7 +7326,7 @@ class LibraryPage extends Page {
                  { label: 'Name', value: 'SortName' },
                  { label: 'OptionRandom', value: 'Random' },
                  { label: 'CommunityRating', value: 'CommunityRating,SortName' },
@@ -2917,7 +3394,26 @@ index 7727c18e..8db208f7 100644
                  { label: 'OptionDateAdded', value: 'DateCreated,SortName' },
                  { label: 'OptionDatePlayed', value: 'DatePlayed,SortName' },
                  { label: 'OptionParentalRating', value: 'OfficialRating,SortName' },
-@@ -6922,6 +7203,165 @@ class LibraryPage extends Page {
+@@ -6919,9 +7336,181 @@ class LibraryPage extends Page {
+             ];
+         }
+ 
++        const type = this.state.libraryInfo?.CollectionType;
++        const holdsTitles =
++            !this._isCollectionList() && (this.state.isCollection || !type || ['movies', 'tvshows'].includes(type));
++        if (holdsTitles) {
++            const sources = await ratingSources();
++            if (this._isDestroyed) return;
++            sortOptions = [
++                ...sortOptions,
++                { fallback: i18n.t('MyRating'), value: `${RATING_SORT}mine` },
++                ...sources.map((source) => ({
++                    fallback: i18n.t('RatingSort', [ratingName(source)]),
++                    value: RATING_SORT + source
++                }))
++            ];
++        }
++
          this._renderSortModal(sortOptions, orderOptions);
      }
  
@@ -2927,12 +3423,9 @@ index 7727c18e..8db208f7 100644
 +
 +    /** Pick a field and search it; with rules already active, open them to edit or add. */
 +    _handleSearch() {
-+        const isCollectionList =
-+            ['boxsets', 'playlists'].includes(this.state.libraryInfo?.CollectionType) ||
-+            !!this.params.folder ||
-+            this.state.viewType === 'Collections';
 +        // A list of collections only has names to search
-+        if (isCollectionList) this._handleTitleSearch();
++        if (this._isCollectionList() || this.state.libraryInfo?.CollectionType === 'playlists')
++            this._handleTitleSearch();
 +        else this._openAdvancedFilter({ quick: !this.state.filters?.Rules });
 +    }
 +
@@ -3083,7 +3576,7 @@ index 7727c18e..8db208f7 100644
      // ========================================================================
      // View Mode Picker
      // ========================================================================
-@@ -6980,11 +7420,11 @@ class LibraryPage extends Page {
+@@ -6980,11 +7569,11 @@ class LibraryPage extends Page {
          const defaultInitialCols = this._getDefaultColumnsForMode(tempMode);
          const isTabSpecific = Boolean(this.state.viewType && this.state.viewType !== 'Items');
          const initialTabColsKey = isTabSpecific
@@ -3097,7 +3590,7 @@ index 7727c18e..8db208f7 100644
          const initialSavedCols = parseInt(
              (initialTabColsKey && storage.getItem(initialTabColsKey)) || storage.getItem(initialColsKey),
              10
-@@ -7217,7 +7657,7 @@ class LibraryPage extends Page {
+@@ -7217,7 +7806,7 @@ class LibraryPage extends Page {
                  const defaultCols = this._getDefaultColumnsForMode(tempMode);
                  const colsKey = isSeerr
                      ? `pref:seerr:gridColumns:${tempMode}`
@@ -3106,7 +3599,7 @@ index 7727c18e..8db208f7 100644
                  const savedCols = parseInt(storage.getItem(colsKey), 10);
                  const validOpts = colOptionsMap[tempMode] || [];
  
-@@ -7269,14 +7709,14 @@ class LibraryPage extends Page {
+@@ -7269,14 +7858,14 @@ class LibraryPage extends Page {
                   */
                  const isTabSpecific = Boolean(this.state.viewType && this.state.viewType !== 'Items');
                  const viewModeKey = isTabSpecific
@@ -3127,7 +3620,25 @@ index 7727c18e..8db208f7 100644
  
                  storage.setItem(viewModeKey, tempMode);
                  storage.setItem(gridModeKey, tempGridMode);
-@@ -7407,8 +7847,8 @@ class LibraryPage extends Page {
+@@ -7330,7 +7919,7 @@ class LibraryPage extends Page {
+                                         data-value="${opt.value}"
+                                         tabindex="0">
+                                     <div class="radio-icon"></div>
+-                                    <span data-i18n="${opt.label}">${i18n.t(opt.label) || opt.fallback || opt.label}</span>
++                                    <span ${opt.label ? `data-i18n="${opt.label}"` : ''}>${opt.label ? i18n.t(opt.label) || opt.fallback || opt.label : escapeHtml(opt.fallback)}</span>
+                                 </button>
+                             `
+                                 )
+@@ -7382,6 +7971,8 @@ class LibraryPage extends Page {
+         const handleSelection = (type, value) => {
+             if (type === 'sort') {
+                 tempSortBy = value;
++                // The best first, unless the order is changed afterwards
++                if (isRatingSort(value)) handleSelection('order', 'Descending');
+             } else if (type === 'order') {
+                 tempSortOrder = value;
+             }
+@@ -7407,8 +7998,8 @@ class LibraryPage extends Page {
              this.state.startIndex = 0;
  
              if (!this._isSubView()) {
@@ -3138,7 +3649,7 @@ index 7727c18e..8db208f7 100644
              }
  
              // Explicitly trigger reload
-@@ -7547,8 +7987,25 @@ class LibraryPage extends Page {
+@@ -7547,8 +8138,25 @@ class LibraryPage extends Page {
          // If we are in a specific view, we might need to adjust params
          // For now, let's just pass what we have.
          let filtersData = null;
@@ -3165,7 +3676,7 @@ index 7727c18e..8db208f7 100644
          } catch (e) {
              log.error('Failed to fetch filters', e);
              // We can still show static filters
-@@ -7562,6 +8019,8 @@ class LibraryPage extends Page {
+@@ -7562,6 +8170,8 @@ class LibraryPage extends Page {
              };
          }
  
@@ -3174,7 +3685,7 @@ index 7727c18e..8db208f7 100644
          this._renderFilterModal(filtersData);
      }
  
-@@ -7677,6 +8136,14 @@ class LibraryPage extends Page {
+@@ -7677,6 +8287,14 @@ class LibraryPage extends Page {
                        separator: '|', // Pipe-delimited collection required by Jellyfin backend
                        items: sortByLabel(genreItems)
                    },
@@ -3189,24 +3700,25 @@ index 7727c18e..8db208f7 100644
                    {
                        title: 'HeaderParentalRatings',
                        id: 'sec-ratings',
-@@ -7741,6 +8208,16 @@ class LibraryPage extends Page {
+@@ -7741,6 +8359,17 @@ class LibraryPage extends Page {
              activeSectionId = validSections[0].id;
          }
  
 +        // Music and online catalogs have none of the fields that the rules use
 +        const hasRules = !isSeerr && !isMusic && this.state.libraryInfo?.CollectionType !== 'boxsets';
-+        const filtersBefore = JSON.stringify(this.state.filters);
++        const filtersBefore = JSON.stringify(this.state.filters || {});
++        this._filtersBefore = filtersBefore;
 +        const openAdvanced = async () => {
 +            this._closeFilterModal();
 +            // The rules work on top of what was just ticked here
-+            if (JSON.stringify(this.state.filters) !== filtersBefore) await this._applyFilters();
++            if (JSON.stringify(this.state.filters || {}) !== filtersBefore) await this._applyFilters();
 +            if (!this._isDestroyed) this._openAdvancedFilter({ returnTo: '#btn-filter' });
 +        };
 +
          // Render HTML Structure
          const html = `
              <div class="library-modal filter-modal split-view">
-@@ -7759,6 +8236,11 @@ class LibraryPage extends Page {
+@@ -7759,6 +8388,11 @@ class LibraryPage extends Page {
                          `
                              )
                              .join('')}
@@ -3218,7 +3730,7 @@ index 7727c18e..8db208f7 100644
                      </div>
  
                      <!-- Right Main Content -->
-@@ -7783,6 +8265,7 @@ class LibraryPage extends Page {
+@@ -7783,6 +8417,7 @@ class LibraryPage extends Page {
          // Local observer for lazy loading filter items
          let filterObserver = null;
          const BATCH_SIZE = 50;
@@ -3226,7 +3738,7 @@ index 7727c18e..8db208f7 100644
  
          // Logic to Render Items for Active Section
          const renderItems = (sectionId, options = {}) => {
-@@ -7805,13 +8288,45 @@ class LibraryPage extends Page {
+@@ -7805,13 +8440,45 @@ class LibraryPage extends Page {
                  filterObserver = null;
              }
  
@@ -3273,7 +3785,7 @@ index 7727c18e..8db208f7 100644
                      const itemKey = item.key || section.itemKey;
                      const itemValue = item.value || '';
                      return itemKey === key && itemValue === value;
-@@ -7823,12 +8338,12 @@ class LibraryPage extends Page {
+@@ -7823,12 +8490,12 @@ class LibraryPage extends Page {
                  }
              }
  
@@ -3288,7 +3800,7 @@ index 7727c18e..8db208f7 100644
                  const html = chunk
                      .map((item) => {
                          // Determine checked state
-@@ -7840,8 +8355,7 @@ class LibraryPage extends Page {
+@@ -7840,8 +8507,7 @@ class LibraryPage extends Page {
                              const stored = this.state.filters[section.itemKey];
                              if (stored) {
                                  // Match against both pipe and legacy comma delimiters for backwards compatibility
@@ -3298,7 +3810,7 @@ index 7727c18e..8db208f7 100644
                              }
                          }
  
-@@ -7849,20 +8363,20 @@ class LibraryPage extends Page {
+@@ -7849,20 +8515,20 @@ class LibraryPage extends Page {
                          <button class="modal-option-btn check-btn ${checked ? 'selected' : ''}"
                                  data-type="${item.type}"
                                  data-key="${item.key || section.itemKey}"
@@ -3323,7 +3835,7 @@ index 7727c18e..8db208f7 100644
                  } else {
                      // Remove old sentinel if exists
                      const oldSentinel = container.querySelector('.filter-sentinel');
-@@ -7938,6 +8452,38 @@ class LibraryPage extends Page {
+@@ -7938,6 +8604,38 @@ class LibraryPage extends Page {
              }
          };
  
@@ -3362,7 +3874,7 @@ index 7727c18e..8db208f7 100644
          // item toggle logic
          const handleItemToggle = (btn) => {
              const key = btn.dataset.key;
-@@ -7963,12 +8509,7 @@ class LibraryPage extends Page {
+@@ -7963,12 +8661,7 @@ class LibraryPage extends Page {
                  const section = validSections.find((s) => s.itemKey === key || s.id === this.state.activeFilterSection);
                  const sep = section?.separator || (key === 'language' || key === 'certification' ? '|' : ',');
                  // Split existing stored selections handling either pipe or comma delimiters
@@ -3376,7 +3888,7 @@ index 7727c18e..8db208f7 100644
                  if (!isSelected) current.push(val);
                  else current = current.filter((v) => v !== val);
  
-@@ -7989,9 +8530,21 @@ class LibraryPage extends Page {
+@@ -7989,9 +8682,21 @@ class LibraryPage extends Page {
  
          // Events: Sidebar Focus/Click
          overlay.querySelectorAll('.filter-category-btn').forEach((btn) => {
@@ -3400,7 +3912,7 @@ index 7727c18e..8db208f7 100644
                      renderItems(id);
                  }
              };
-@@ -8002,7 +8555,9 @@ class LibraryPage extends Page {
+@@ -8002,70 +8707,19 @@ class LibraryPage extends Page {
          // Events: Main Content Delegation
          overlay.querySelector('#filter-main').addEventListener('click', (e) => {
              const btn = e.target.closest('.modal-option-btn');
@@ -3411,10 +3923,28 @@ index 7727c18e..8db208f7 100644
          });
  
          // Actions
-@@ -8028,32 +8583,7 @@ class LibraryPage extends Page {
+         this.$('#btn-filter-clear').addEventListener('click', () => {
+             this.state.filters = {};
+-
+-            // Clear in-memory route filter and page parameters
+-            delete this.params.filters;
+-            delete this.params.page;
+-
+-            // Invalidate cached memory pages for this library so stale pages are purged
+-            state.clearByPrefix(`library:state:${this.state.libraryId}`);
+-
+-            // ------------------------------------------------------------------
+-            // Remove the persisted filter configuration since user cleared all.
+-            // ------------------------------------------------------------------
+-            if (!this._isSubView()) {
+-                const filtersKey = `pref:library:filters:${this.state.libraryId}`;
+-                storage.removeItem(filtersKey);
+-            }
+-
+             renderItems(this.state.activeFilterSection);
          });
  
-         this.$('#btn-filter-apply').addEventListener('click', async () => {
+-        this.$('#btn-filter-apply').addEventListener('click', async () => {
 -            this.state.startIndex = 0;
 -
 -            // Reset page parameter on applying new filter set
@@ -3441,11 +3971,45 @@ index 7727c18e..8db208f7 100644
 -            }
 -
 -            await this._loadItems();
-+            await this._applyFilters();
-             this._closeFilterModal();
+-            this._closeFilterModal();
+-
+-            // Restore Focus safely
+-            const btn = this.$('#btn-filter');
+-            if (btn) focusManager.focusElement(btn);
+-        });
+-
+-        this.$('#btn-filter-close').addEventListener('click', () => {
+-            this._closeFilterModal();
+-            const btn = this.$('#btn-filter');
+-            if (btn) focusManager.focusElement(btn);
+-        });
++        this.$('#btn-filter-apply').addEventListener('click', () => this._finishFilterModal(true));
++        this.$('#btn-filter-close').addEventListener('click', () => this._finishFilterModal(false));
  
-             // Restore Focus safely
-@@ -8140,6 +8670,8 @@ class LibraryPage extends Page {
+         // Focus Management Registration
+         this.registerFocusSection('filter-sidebar', overlay.querySelector('.filter-sidebar'), {
+@@ -8109,6 +8763,20 @@ class LibraryPage extends Page {
+         // No longer used, we re-render or handle manually
+     }
+ 
++    /**
++     * Leave the filter window. Apply and Back keep what was ticked; Close drops it.
++     * @param {boolean} keep
++     */
++    async _finishFilterModal(keep) {
++        const before = this._filtersBefore || '{}';
++        this._closeFilterModal();
++        if (!keep) this.state.filters = JSON.parse(before);
++        else if (JSON.stringify(this.state.filters || {}) !== before) await this._applyFilters();
++        if (this._isDestroyed) return;
++        const btn = this.$('#btn-filter');
++        if (btn) focusManager.focusElement(btn);
++    }
++
+     _closeFilterModal() {
+         const overlay = this.$('#modal-overlay');
+         if (!overlay) return;
+@@ -8140,6 +8808,8 @@ class LibraryPage extends Page {
      _renderModal(title, options, onSelect) {
          const overlay = this.$('#modal-overlay');
          if (!overlay) return;
@@ -3454,7 +4018,7 @@ index 7727c18e..8db208f7 100644
  
          overlay.innerHTML = `
              <div class="library-modal">
-@@ -8177,8 +8709,10 @@ class LibraryPage extends Page {
+@@ -8177,8 +8847,10 @@ class LibraryPage extends Page {
          this.$('#modal-close').addEventListener('click', () => this._closeModal());
  
          // Trap Focus
@@ -3467,7 +4031,7 @@ index 7727c18e..8db208f7 100644
  
          // Single section for the whole modal handles navigation naturally
          // (options -> close button)
-@@ -8202,6 +8736,8 @@ class LibraryPage extends Page {
+@@ -8202,6 +8874,8 @@ class LibraryPage extends Page {
          const overlay = this.$('#modal-overlay');
          if (!overlay || !overlay.classList.contains('visible')) return;
  
@@ -3476,7 +4040,7 @@ index 7727c18e..8db208f7 100644
          // Unregister all specific modal sections (sort AND view mode picker)
          focusManager.unregister('library-modal');
          focusManager.unregister('sort-by-col');
-@@ -8213,6 +8749,8 @@ class LibraryPage extends Page {
+@@ -8213,6 +8887,8 @@ class LibraryPage extends Page {
          focusManager.unregister('filter-col');
          focusManager.unregister('filter-actions');
          focusManager.unregister('filter-close-btn');
@@ -3485,7 +4049,18 @@ index 7727c18e..8db208f7 100644
  
          overlay.classList.remove('visible');
          overlay.setAttribute('aria-hidden', 'true');
-@@ -8285,7 +8823,8 @@ class LibraryPage extends Page {
+@@ -8255,7 +8931,9 @@ class LibraryPage extends Page {
+                 viewType === 'Songs' ||
+                 viewType === 'Playlists');
+ 
+-        const isCollections = (collectionType === 'boxsets' || collectionType === 'playlists') && viewType === 'Items';
++        const isCollections =
++            viewType === 'Collections' ||
++            ((collectionType === 'boxsets' || collectionType === 'playlists') && viewType === 'Items');
+ 
+         // Home Videos, Music Videos, and Photos often use 'Folders' or 'Videos' or 'Photos' viewType
+         const isFolderLikeMain =
+@@ -8285,7 +8963,8 @@ class LibraryPage extends Page {
          const isAlphaVisible = !isSeerr && (shouldShow || isSubView || isSubFolder);
  
          const isCollectionsLike = collectionType === 'boxsets' || collectionType === 'playlists';
@@ -3495,14 +4070,21 @@ index 7727c18e..8db208f7 100644
  
          const controls = this.$('#library-controls');
          const controlsRow = this.$('.library-controls-row');
-@@ -8307,6 +8846,16 @@ class LibraryPage extends Page {
+@@ -8305,8 +8984,22 @@ class LibraryPage extends Page {
+         if (alphaPicker) alphaPicker.style.display = isAlphaVisible ? 'flex' : 'none';
+         if (tabsContainer) tabsContainer.style.display = isTabsVisible ? 'flex' : 'none';
          if (shuffleBtn) shuffleBtn.style.display = isSeerr ? 'none' : '';
-         if (filterBtn) filterBtn.style.display = isSeerr && isStudioOrNetwork ? 'none' : '';
+-        if (filterBtn) filterBtn.style.display = isSeerr && isStudioOrNetwork ? 'none' : '';
++        const isCollectionList = this._isCollectionList();
++        if (filterBtn) {
++            filterBtn.style.display = (isSeerr && isStudioOrNetwork) || isCollectionList ? 'none' : '';
++        }
          if (sortBtn) sortBtn.style.display = isSeerr && isStudioOrNetwork ? 'none' : '';
 +        const searchBtn = this.$('#btn-search-title');
 +        const selectBtn = this.$('#btn-select');
 +        if (selectBtn) {
-+            const holdsTitles = !isSeerr && !isCollectionsLike && !['music', 'photos'].includes(collectionType);
++            const holdsTitles =
++                isCollectionList || (!isSeerr && !isCollectionsLike && !['music', 'photos'].includes(collectionType));
 +            const canSelect = holdsTitles && viewType !== 'Episodes' && this._canEditCollections();
 +            selectBtn.style.display = canSelect ? '' : 'none';
 +        }
@@ -3512,11 +4094,97 @@ index 7727c18e..8db208f7 100644
  
          // 1. Configure Tabs (if visible)
          if (tabsContainer && isTabsVisible) {
+diff --git a/src/pages/settings/controllers/SettingsDropdownConfig.js b/src/pages/settings/controllers/SettingsDropdownConfig.js
+index fda42a12..ee0a1f43 100644
+--- a/src/pages/settings/controllers/SettingsDropdownConfig.js
++++ b/src/pages/settings/controllers/SettingsDropdownConfig.js
+@@ -52,6 +52,7 @@ export function getSettingsDropdownMap() {
+         'display-scale-select': { key: 'pref:displayScale', type: 'local' },
+         'text-scale-select': { key: 'litefin:textScale', type: 'local' },
+         'home-rows-limit-select': { key: 'pref:homeRowsLimit', type: 'local', triggerEvent: true },
++        'resume-min-minutes-select': { key: 'pref:resumeMinMinutes', type: 'local', triggerEvent: true },
+         'next-up-max-days-select': { key: 'pref:nextUpMaxDays', type: 'local' },
+         'recommendation-row-count-select': { key: 'pref:recommendationRowCount', type: 'local', triggerEvent: true },
+         'badge-style-select': { key: 'litefin:badgeStyle', type: 'local' },
+diff --git a/src/pages/settings/controllers/SettingsDropdownDispatcher.js b/src/pages/settings/controllers/SettingsDropdownDispatcher.js
+index de569987..bfb07c5c 100644
+--- a/src/pages/settings/controllers/SettingsDropdownDispatcher.js
++++ b/src/pages/settings/controllers/SettingsDropdownDispatcher.js
+@@ -211,6 +211,11 @@ export class SettingsDropdownDispatcher {
+             state.delete('home:pageCache');
+         }
+ 
++        // Fill the Continue Watching row again with the new minimum
++        if (settingConfig.key === 'pref:resumeMinMinutes') {
++            state.delete('home:pageCache');
++        }
++
+         // --------------------------------------------------------------------
+         // The number of recommendation rows changes the Home row structure.
+         // Invalidate Home page cache and update Home layout editor UI immediately
+diff --git a/src/pages/settings/tabs/HomeTab.js b/src/pages/settings/tabs/HomeTab.js
+index 5f2fa34c..3c0a93a0 100644
+--- a/src/pages/settings/tabs/HomeTab.js
++++ b/src/pages/settings/tabs/HomeTab.js
+@@ -8,6 +8,7 @@
+  * ============================================================================
+  */
+ 
++import { RESUME_MINUTES, getResumeMinutes } from '../../../utils/ResumeFilter.js';
+ import { storage } from '../../../utils/StorageService.js';
+ import { i18n } from '../../../utils/i18n.js';
+ import { api, auth } from '../../../api/index.js';
+@@ -190,6 +191,18 @@ export class HomeTab {
+ 
+                 ${this._item(i18n.t('HomeInitialFocus') || 'Initial Focus', i18n.t('HomeInitialFocusDescription') || 'Choose whether the home page initially focuses the hero carousel or the first content row.', this._drop('home-initial-focus-select', initialFocusOpts, initialFocus), 'home-initial-focus-item', heroEnabled)}
+                 ${this._item(i18n.t('LabelHomeRowsLimit') || 'Home Rows Limit', i18n.t('HomeRowsLimitDescription') || 'Maximum items per row.', this._drop('home-rows-limit-select', rowsOpts, parseInt(storage.getItem('pref:homeRowsLimit') || 12, 10)))}
++                ${this._item(
++                    i18n.t('ResumeMinimum'),
++                    i18n.t('ResumeMinimumDescription'),
++                    this._drop(
++                        'resume-min-minutes-select',
++                        RESUME_MINUTES.map((n) => ({
++                            value: n,
++                            label: n ? i18n.t('RuleMinutes', [n]) : i18n.t('ResumeMinimumOff')
++                        })),
++                        getResumeMinutes()
++                    )
++                )}
+                 ${this._item(i18n.t('LabelMergeResumeNextUp'), i18n.t('LabelMergeResumeNextUpDescription'), this._toggle('toggle-merge-resume-nextup', shouldMergeResumeNextUp()))}
+                 ${this._item(i18n.t('LabelEnableRecommendationRows') || i18n.t('EnableRecommendationRows') || 'Enable Recommendation Rows', i18n.t('LabelEnableRecommendationRowsDescription') || i18n.t('EnableRecommendationRowsDescription') || 'Display personalized recommendations based on viewing history and favorites.', this._toggle('toggle-enable-recommendations', enableRecommendations))}
+                 ${this._item(i18n.t('LabelBecauseYouWatched'), i18n.t('LabelBecauseYouWatchedDescription'), this._toggle('toggle-because-you-watched', bywEnabled), 'recommendation-byw-item', enableRecommendations)}
+diff --git a/src/pages/settings/tabs/PlayerTab.js b/src/pages/settings/tabs/PlayerTab.js
+index 1d0dd296..af8a4d1f 100644
+--- a/src/pages/settings/tabs/PlayerTab.js
++++ b/src/pages/settings/tabs/PlayerTab.js
+@@ -58,6 +58,7 @@ const CODEC_ITEMS = [
+ /** Settings that invalidate hardware capability cache when toggled */
+ const CLEAR_CAPS_KEYS = new Set([
+     'preferDirectPlayAudio',
++    'receiverThroughTv',
+     'enableFlacInVideo',
+     'enablePcmInVideo',
+     'enableFmp4HlsContainer',
+@@ -368,6 +369,14 @@ export class PlayerTab {
+                 <div class="setting-item"><div class="setting-label"><span class="setting-name" data-i18n="MaxStreamingBitrate">${i18n.t('MaxStreamingBitrate')}</span><span class="setting-description" data-i18n="MaxStreamingBitrateDescription">${i18n.t('MaxStreamingBitrateDescription')}</span></div><div class="setting-control">${this._drop('max-bitrate-select', [{ value: 0, label: i18n.t('AutoRecommended') }, ...[120, 80, 60, 40, 30, 20, 15, 10, 8, 6, 4, 3, 2, 1.5, 1].map((mb) => ({ value: mb * 1000000, label: i18n.t('BitrateMbps', [String(mb)]) })), { value: 750000, label: i18n.t('BitrateKbps', ['750']) }, { value: 500000, label: i18n.t('BitrateKbps', ['500']) }], PlayerSettings.get('maxBitrateInternet') || 0)}</div></div>
+ 
+                 <h3 class="setting-section-title" data-i18n="AudioSettings">${i18n.t('AudioSettings') || 'Audio'}</h3>
++                ${
++                    platformInfo.isAndroid
++                        ? `<div class="setting-item">
++                    <div class="setting-label"><span class="setting-name">${i18n.t('ReceiverThroughTv')}</span><span class="setting-description">${i18n.t('ReceiverThroughTvDescription')}</span></div>
++                    <div class="setting-control"><button class="toggle-switch ${PlayerSettings.get('receiverThroughTv') ? 'active' : ''}" id="toggle-receiver-through-tv" data-setting="receiverThroughTv" tabindex="0"></button></div>
++                </div>`
++                        : ''
++                }
+                 <div class="setting-item"><div class="setting-label"><span class="setting-name" data-i18n="AllowedAudioChannels">${i18n.t('AllowedAudioChannels') || 'Maximum Audio Channels'}</span><span class="setting-description" data-i18n="AllowedAudioChannelsDescription">${i18n.t('AllowedAudioChannelsDescription') || 'Maximum audio channels allowed for Direct Play. Tracks with more channels will be transcoded.'}</span></div><div class="setting-control">${this._drop(
+                     'allowed-audio-channels-select',
+                     [
 diff --git a/src/styles/details.css b/src/styles/details.css
-index f2082b54..2f11cbcc 100644
+index f2082b54..ef634454 100644
 --- a/src/styles/details.css
 +++ b/src/styles/details.css
-@@ -2521,3 +2521,19 @@ html[dir="rtl"][data-layout-quirks="c26"] .episode-row-rating svg {
+@@ -2521,3 +2521,50 @@ html[dir="rtl"][data-layout-quirks="c26"] .episode-row-rating svg {
          contain-intrinsic-size: auto 511px;
      }
  }
@@ -3536,11 +4204,42 @@ index f2082b54..2f11cbcc 100644
 +    font-weight: 600;
 +    line-height: 1;
 +}
++
++/* Previous and next in the list */
++.list-nav {
++    position: absolute;
++    top: 10px;
++    left: 107px;
++    right: 175px;
++    z-index: 20;
++    display: flex;
++    pointer-events: none;
++}
++
++.list-nav.hidden,
++.list-nav-btn.hidden {
++    display: none;
++}
++
++.list-nav .list-nav-btn {
++    background: rgba(0, 0, 0, 0.45);
++}
++
++.list-nav .list-nav-btn[data-step='1'] {
++    margin-left: auto;
++}
++
++.list-nav .list-nav-btn.focused,
++.list-nav .list-nav-btn:focus {
++    background: var(--jf-accent, #6c6cde);
++    color: #fff;
++    transform: scale(1.12);
++}
 diff --git a/src/styles/library.css b/src/styles/library.css
-index 1810c054..b8a4f512 100644
+index 1810c054..4295eca6 100644
 --- a/src/styles/library.css
 +++ b/src/styles/library.css
-@@ -2187,3 +2187,136 @@ html[data-layout-tier="ultra-legacy"] .library-row {
+@@ -2187,3 +2187,159 @@ html[data-layout-tier="ultra-legacy"] .library-row {
      color: var(--jf-text-secondary, rgba(255, 255, 255, 0.6));
      letter-spacing: 0.02em;
  }
@@ -3676,6 +4375,29 @@ index 1810c054..b8a4f512 100644
 +.advanced-filter .rule-input {
 +    width: 100%;
 +    margin-bottom: 12px;
++}
++
++/* The Filter button while filters are active */
++.control-btn.filter-on {
++    border-color: var(--jf-accent, #6c6cde);
++    box-shadow: inset 0 0 0 2px var(--jf-accent, #6c6cde);
++}
++
++.control-btn .filter-count {
++    min-width: 26px;
++    margin-left: 10px;
++    padding: 0 7px;
++    border-radius: 13px;
++    background: var(--jf-accent, #6c6cde);
++    color: #fff;
++    font-size: 17px;
++    font-weight: 600;
++    line-height: 26px;
++    text-align: center;
++}
++
++.control-btn .filter-count.hidden {
++    display: none;
 +}
 diff --git a/src/utils/AdvancedFilter.js b/src/utils/AdvancedFilter.js
 new file mode 100644
@@ -4106,10 +4828,10 @@ index 06ab193d..686863fd 100644
          // --- 2. Bottom-Left Badges: Media Source Versions Count ---
 diff --git a/src/utils/LocalItemQuery.js b/src/utils/LocalItemQuery.js
 new file mode 100644
-index 00000000..142806a5
+index 00000000..efef4405
 --- /dev/null
 +++ b/src/utils/LocalItemQuery.js
-@@ -0,0 +1,317 @@
+@@ -0,0 +1,333 @@
 +/**
 + * ============================================================================
 + * Litefin - Local Item Query
@@ -4124,10 +4846,12 @@ index 00000000..142806a5
 + *   Countries      pipe-delimited country names
 + *   TitleContains  words that must all be in the title (accents ignored)
 + *   AdvancedRules  JSON of an advanced filter (see AdvancedFilter)
++ *   SortBy         also "Rating:imdb", "Rating:mine"… (see RatingsIndex)
 + * ============================================================================
 + */
 +
 +import { buildMatcher, completeRules, loadIndex, normalizeCountry, simplify } from './AdvancedFilter.js';
++import { isRatingSort, sortByRating } from './RatingsIndex.js';
 +
 +export { normalizeCountry, simplify };
 +
@@ -4152,7 +4876,9 @@ index 00000000..142806a5
 +const optionCache = new Map();
 +
 +export function needsLocalQuery(params) {
-+    return Boolean(params && (params.Countries || params.TitleContains || params.AdvancedRules));
++    return Boolean(
++        params && (params.Countries || params.TitleContains || params.AdvancedRules || isRatingSort(params.SortBy))
++    );
 +}
 +
 +export function matchesLocalFilters(item, countries, words) {
@@ -4200,6 +4926,12 @@ index 00000000..142806a5
 +    const cached = listCache.get(cacheKey);
 +    if (params.StartIndex > 0 && cached && Date.now() - cached.time < MAX_AGE_MS) return cached.ids;
 +
++    const byRating = isRatingSort(params.SortBy);
++    if (byRating) {
++        // The server sorts by name, which decides between equal ratings
++        query.SortBy = 'SortName';
++        query.SortOrder = 'Ascending';
++    }
 +    const filter = params.AdvancedRules ? JSON.parse(params.AdvancedRules) : null;
 +    const rules = completeRules(filter);
 +    const [result, matchesRules, knownIndex] = await Promise.all([
@@ -4234,6 +4966,7 @@ index 00000000..142806a5
 +    let ids = found
 +        .filter((item) => matchesLocalFilters(item, countries, words) && followsRules(item))
 +        .map((i) => i.Id);
++    if (byRating) ids = await sortByRating(api, ids, params.SortBy, params.SortOrder);
 +    if (filter && filter.limit > 0) ids = ids.slice(0, filter.limit);
 +
 +    listCache.delete(cacheKey);
@@ -4378,6 +5111,11 @@ index 00000000..142806a5
 +        { ...query, Limit: EVERYTHING, Fields: '', EnableUserData: false, EnableTotalRecordCount: false },
 +        options
 +    );
++    if (query.ParentId && !((all && all.Items) || []).length) {
++        // Some servers do not link collections to a library: then show all of them
++        const { ParentId, ...everywhere } = query;
++        return queryCollectionFolders(api, { ...params, ParentId: undefined, ...everywhere }, options);
++    }
 +    let entries = groupCollections((all && all.Items) || []);
 +    if (wanted !== '*') {
 +        const folder = entries.find((entry) => entry.key === wanted);
@@ -4427,6 +5165,344 @@ index 00000000..142806a5
 +        .filter(Boolean);
 +    return answer;
 +}
+diff --git a/src/utils/PlayerSettings.js b/src/utils/PlayerSettings.js
+index 1e1b6646..bd03db77 100644
+--- a/src/utils/PlayerSettings.js
++++ b/src/utils/PlayerSettings.js
+@@ -119,6 +119,10 @@ const DEFAULTS = {
+     // =========================================================================
+     preferDirectPlayAudio: true,
+ 
++    // The receiver gets its sound through the TV (HDMI ARC), which only lets
++    // stereo and Dolby Digital through. Android only.
++    receiverThroughTv: false,
++
+     // =========================================================================
+     // TUNNELED VIDEO PLAYBACK (Android ExoPlayer)
+     // =========================================================================
+diff --git a/src/utils/RatingsIndex.js b/src/utils/RatingsIndex.js
+new file mode 100644
+index 00000000..8a3e31a5
+--- /dev/null
++++ b/src/utils/RatingsIndex.js
+@@ -0,0 +1,231 @@
++/**
++ * ============================================================================
++ * Litefin - Ratings Index
++ * ============================================================================
++ * Jellyfin can only sort by its own two ratings, and the MDBList plugin on the
++ * server answers for one title at a time. So the app asks for each title once,
++ * keeps the answers on the device, and sorts by any of them (see LocalItemQuery).
++ *
++ * A sort by rating is written as "Rating:letterboxd", or "Rating:mine" for the
++ * user's own rating.
++ * ============================================================================
++ */
++
++import { getMdbProviderInfo, normalizeSourceKey } from '../plugins/installed/mdblist-ratings/ratingsFormatter.js';
++
++export const RATING_SORT = 'Rating:';
++const MINE = 'mine';
++
++const DAY_MS = 24 * 60 * 60 * 1000;
++// Ratings move slowly; a title without any may get them soon
++const KEEP_MS = 21 * DAY_MS;
++const KEEP_EMPTY_MS = 2 * DAY_MS;
++const AT_ONCE = 6;
++const SAVE_EVERY = 500;
++const DB_NAME = 'my-litefin';
++const DB_KEY = 'ratings';
++
++// Offered before the first collection, when the available ones are not known yet
++const USUAL_SOURCES = [
++    'imdb',
++    'tmdb',
++    'tomatoes',
++    'popcorn',
++    'metacritic',
++    'metacriticuser',
++    'letterboxd',
++    'trakt',
++    'rogerebert'
++];
++
++let titles = null; // Map: id -> { t: time, r: { imdb: 84, … } }
++let collecting = null;
++const listeners = new Set();
++
++export const isRatingSort = (sortBy) => String(sortBy || '').startsWith(RATING_SORT);
++
++/** Follow the first, longer collection: called with (done, total). */
++export function onRatingsProgress(listener) {
++    listeners.add(listener);
++    return () => listeners.delete(listener);
++}
++
++// ----------------------------------------------------------------------------
++// Storage: too large for the settings, so it has its own small database
++// ----------------------------------------------------------------------------
++
++function openDb() {
++    return new Promise((resolve, reject) => {
++        const request = indexedDB.open(DB_NAME, 1);
++        request.onupgradeneeded = () => request.result.createObjectStore('data');
++        request.onsuccess = () => resolve(request.result);
++        request.onerror = () => reject(request.error);
++    });
++}
++
++async function withStore(mode, work) {
++    try {
++        const db = await openDb();
++        return await new Promise((resolve, reject) => {
++            const transaction = db.transaction('data', mode);
++            const request = work(transaction.objectStore('data'));
++            transaction.oncomplete = () => {
++                db.close();
++                resolve(request.result);
++            };
++            transaction.onerror = () => reject(transaction.error);
++        });
++    } catch (_) {
++        // Without storage the ratings last until the app is closed
++        return undefined;
++    }
++}
++
++async function load() {
++    if (!titles) {
++        const saved = await withStore('readonly', (store) => store.get(DB_KEY));
++        if (!titles) titles = new Map(saved || []);
++    }
++    return titles;
++}
++
++const save = () => withStore('readwrite', (store) => store.put(Array.from(titles), DB_KEY));
++
++// ----------------------------------------------------------------------------
++// Values
++// ----------------------------------------------------------------------------
++
++/** One scale per source, 0 to 100, so that all its values can be compared. */
++export function readRatings(answer) {
++    const ratings = {};
++    if (!answer || !answer.hasCache) return ratings;
++    (answer.ratings || []).forEach((rating) => {
++        const source = String(rating.source || '')
++            .trim()
++            .toLowerCase();
++        const key = normalizeSourceKey(source);
++        const score = parseFloat(rating.score);
++        const value = parseFloat(rating.value);
++        let result = null;
++        if (score > 0) result = score;
++        else if (value > 0) {
++            const outOf = ['letterboxd', 'rogerebert'].includes(key) && value <= 5 ? 5 : value <= 10 ? 10 : 100;
++            result = (value * 100) / outOf;
++        }
++        // The source itself goes before another one that repeats its rating
++        if (result !== null && (ratings[key] === undefined || source === key)) ratings[key] = result;
++    });
++    return ratings;
++}
++
++export function ratingName(source) {
++    const info = getMdbProviderInfo(source, 80, 80);
++    return (info && info.displayName) || source;
++}
++
++/** The sources to choose from: those found in the library, the most common first. */
++export async function ratingSources() {
++    const counts = new Map();
++    (await load()).forEach(({ r }) => {
++        Object.keys(r).forEach((key) => counts.set(key, (counts.get(key) || 0) + 1));
++    });
++    if (counts.size === 0) return USUAL_SOURCES;
++    return Array.from(counts.keys()).sort((a, b) => counts.get(b) - counts.get(a));
++}
++
++// ----------------------------------------------------------------------------
++// Collection
++// ----------------------------------------------------------------------------
++
++function isFresh(entry) {
++    if (!entry) return false;
++    const keep = Object.keys(entry.r).length > 0 ? KEEP_MS : KEEP_EMPTY_MS;
++    return Date.now() - entry.t < keep;
++}
++
++async function collect(api, ids, report) {
++    let next = 0;
++    let done = 0;
++    let failed = 0;
++    let missing = null;
++    const worker = async () => {
++        while (next < ids.length && !missing) {
++            const id = ids[next];
++            next += 1;
++            try {
++                const answer = await api.getPluginRatings(id);
++                titles.set(id, { t: Date.now(), r: readRatings(answer) });
++            } catch (error) {
++                failed += 1;
++                // Not installed, or the server is gone: no use asking for the rest
++                if ([401, 403, 404].includes(error && error.status) || failed > 20) missing = error;
++            }
++            done += 1;
++            if (report && done % 10 === 0) report(done, ids.length);
++            if (done % SAVE_EVERY === 0) await save();
++        }
++    };
++    await Promise.all(Array.from({ length: Math.min(AT_ONCE, ids.length) }, worker));
++    if (done > failed) await save();
++    if (missing) throw missing;
++}
++
++/**
++ * Makes sure that the ratings of these titles are known.
++ * Titles never asked before are waited for; older answers are renewed afterwards.
++ */
++async function ensure(api, ids) {
++    await load();
++    if (collecting) await collecting.catch(() => {});
++    const unknown = ids.filter((id) => !titles.has(id));
++    if (unknown.length > 0) {
++        const report = (done, total) => listeners.forEach((listener) => listener(done, total));
++        // A few new titles are quick: no need to announce it
++        collecting = collect(api, unknown, unknown.length > 60 ? report : null);
++        try {
++            await collecting;
++        } finally {
++            collecting = null;
++            listeners.forEach((listener) => listener(1, 1));
++        }
++        return;
++    }
++    const old = ids.filter((id) => !isFresh(titles.get(id)));
++    if (old.length > 0) {
++        collecting = collect(api, old, null);
++        collecting
++            .catch(() => {})
++            .then(() => {
++                collecting = null;
++            });
++    }
++}
++
++/** Sorts ids by a rating; titles without that rating come last, in the order they had. */
++export async function sortByRating(api, ids, sortBy, sortOrder) {
++    const source = sortBy.slice(RATING_SORT.length).split(',')[0];
++    let valueOf;
++    if (source === MINE) {
++        const mine = await api.getMyRatings();
++        valueOf = (id) => mine.get(id);
++    } else {
++        await ensure(api, ids);
++        valueOf = (id) => titles.get(id)?.r[source];
++    }
++    const direction = sortOrder === 'Ascending' ? 1 : -1;
++    return ids
++        .map((id, index) => ({ id, index, value: valueOf(id) || null }))
++        .sort((a, b) => {
++            if (a.value === null || b.value === null) {
++                return (a.value === null) - (b.value === null) || a.index - b.index;
++            }
++            return (a.value - b.value) * direction || a.index - b.index;
++        })
++        .map(({ id }) => id);
++}
++
++/** For tests. */
++export function forgetRatings() {
++    titles = null;
++    collecting = null;
++}
+diff --git a/src/utils/ResumeFilter.js b/src/utils/ResumeFilter.js
+new file mode 100644
+index 00000000..32f54127
+--- /dev/null
++++ b/src/utils/ResumeFilter.js
+@@ -0,0 +1,14 @@
++/**
++ * Litefin - minimum time watched before a film appears in "Continue watching".
++ * Jellyfin has a similar limit, but only as a percentage of the film.
++ */
++
++import { storage } from './StorageService.js';
++
++export const RESUME_MINUTES = [0, 5, 10, 15, 20, 30, 45, 60];
++const DEFAULT_MINUTES = 15;
++
++export function getResumeMinutes() {
++    const saved = parseInt(storage.getItem('pref:resumeMinMinutes'), 10);
++    return Number.isNaN(saved) ? DEFAULT_MINUTES : saved;
++}
+diff --git a/src/utils/SidebarLayoutManager.js b/src/utils/SidebarLayoutManager.js
+index b2431ddb..edf638b6 100644
+--- a/src/utils/SidebarLayoutManager.js
++++ b/src/utils/SidebarLayoutManager.js
+@@ -62,6 +62,9 @@ const MODERN_STATIC_ITEMS = [
+  * The storage key used to persist sidebar layout data.
+  */
+ const STORAGE_KEY = 'pref:sidebarLayout';
++const CLASSIC_KEY = 'pref:sidebarLayout_classic';
++const MODERN_KEY = 'pref:sidebarLayout_modern';
++const SHARED_KEY = 'pref:sidebarLayout_shared';
+ 
+ class SidebarLayoutManager {
+     /**
+@@ -85,7 +88,7 @@ class SidebarLayoutManager {
+      */
+     getStorageKey() {
+         const isModern = !layoutManager.isClassicSidebarLayout();
+-        return isModern ? 'pref:sidebarLayout_modern' : 'pref:sidebarLayout_classic';
++        return isModern ? MODERN_KEY : CLASSIC_KEY;
+     }
+ 
+     // ─────────────────────────────────────────────────────────────────────────
+@@ -97,6 +100,7 @@ class SidebarLayoutManager {
+      * @returns {{ items: Array<{id: string, hidden: boolean, order: number}>, libraryItems: Array<{id: string, hidden: boolean, order: number}>, defaultFocus: string }|null}
+      */
+     getSavedConfig() {
++        this._shareLayouts();
+         const key = this.getStorageKey();
+         let raw = storage.getItem(key);
+         // Fallback for legacy key if the specific classic one doesn't exist yet
+@@ -122,9 +126,31 @@ class SidebarLayoutManager {
+         if (config.libraryItems) {
+             config.libraryItems.forEach((item, index) => (item.order = index));
+         }
+-        const key = this.getStorageKey();
+-        storage.setItem(key, JSON.stringify(config));
+-        log.info(`Sidebar layout saved for key: ${key}`);
++        // The same order and hidden items in every sidebar style
++        const items = config.items || [];
++        const classic = items.some((item) => item.id === 'user')
++            ? config
++            : { ...config, items: [{ id: 'user', hidden: false }, ...items].map((item, order) => ({ ...item, order })) };
++        storage.setItem(CLASSIC_KEY, JSON.stringify(items.length ? classic : config));
++        storage.setItem(MODERN_KEY, JSON.stringify(config));
++        storage.setItem(SHARED_KEY, 'true');
++        log.info('Sidebar layout saved for all sidebar styles');
++    }
++
++    /**
++     * Earlier versions kept one order for Classic and another for the modern
++     * styles. The Classic one, if any, becomes the order of all styles.
++     */
++    _shareLayouts() {
++        if (storage.getItem(SHARED_KEY) === 'true') return;
++        storage.setItem(SHARED_KEY, 'true');
++        const saved = storage.getItem(CLASSIC_KEY) || storage.getItem(STORAGE_KEY) || storage.getItem(MODERN_KEY);
++        if (!saved) return;
++        try {
++            this.saveConfig(JSON.parse(saved));
++        } catch (e) {
++            log.error('Failed to share the saved sidebar layout', e);
++        }
+     }
+ 
+     // ─────────────────────────────────────────────────────────────────────────
 diff --git a/src/utils/VersionChecker.js b/src/utils/VersionChecker.js
 index c267d055..c16fe778 100644
 --- a/src/utils/VersionChecker.js
@@ -4616,6 +5692,47 @@ index 00000000..25472cca
 +    assert.equal(valueKind('actor', 'is'), 'person');
 +    assert.equal(takesSeveral('year', 'atLeast'), false);
 +});
+diff --git a/tests/AndroidAudioProfile.test.js b/tests/AndroidAudioProfile.test.js
+new file mode 100644
+index 00000000..c209f053
+--- /dev/null
++++ b/tests/AndroidAudioProfile.test.js
+@@ -0,0 +1,35 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++
++const saved = new Map();
++globalThis.localStorage = {
++    getItem: (key) => (saved.has(key) ? saved.get(key) : null),
++    setItem: (key, value) => saved.set(key, String(value)),
++    removeItem: (key) => saved.delete(key)
++};
++globalThis.screen = { width: 1920, height: 1080 };
++globalThis.window = globalThis;
++
++const { PlayerSettings } = await import('../src/utils/PlayerSettings.js');
++const { buildJellyfinProfile } = await import('../src/api/profiles/AndroidProfile.js');
++
++const videoOf = (profile) => profile.DirectPlayProfiles.find((p) => p.Type === 'Video').AudioCodec.split(',');
++const limitOf = (profile) => profile.CodecProfiles.find((p) => p.Type === 'VideoAudio' && /aac/.test(p.Codec || ''));
++
++globalThis.LitefinAndroid = { getSupportedVideoCodecs: () => JSON.stringify({ h264: true, hevc: true }) };
++PlayerSettings.set('playerBackend', 'exoplayer');
++
++test('a receiver behind the TV gets stereo or Dolby Digital only', () => {
++    const usual = buildJellyfinProfile();
++    assert.ok(videoOf(usual).includes('truehd'));
++    assert.equal(limitOf(usual), undefined);
++
++    PlayerSettings.set('receiverThroughTv', true);
++    const throughTv = buildJellyfinProfile();
++    const codecs = videoOf(throughTv);
++    assert.ok(codecs.includes('ac3') && codecs.includes('aac'));
++    ['eac3', 'truehd', 'dts', 'dtshd'].forEach((codec) => assert.ok(!codecs.includes(codec), codec));
++    assert.equal(limitOf(throughTv).Conditions[0].Value, '2');
++    throughTv.TranscodingProfiles.filter((p) => p.Type === 'Video').forEach((p) => assert.equal(p.AudioCodec, 'ac3'));
++    PlayerSettings.set('receiverThroughTv', false);
++});
 diff --git a/tests/LocalItemQuery.test.js b/tests/LocalItemQuery.test.js
 new file mode 100644
 index 00000000..5019a47d
@@ -4777,6 +5894,130 @@ index 00000000..5019a47d
 +    assert.deepEqual(await list({ StartIndex: 4, Limit: 2 }), [8, 'BFI Collections/4', 'Cannes Collections/3']);
 +    assert.deepEqual(await list({ NameStartsWith: 'C' }), [1, 'Cannes Collections/3']);
 +    assert.deepEqual(await list({ NameLessThan: 'C', Limit: 0 }), [5]);
++});
+diff --git a/tests/RatingsIndex.test.js b/tests/RatingsIndex.test.js
+new file mode 100644
+index 00000000..5176d3c1
+--- /dev/null
++++ b/tests/RatingsIndex.test.js
+@@ -0,0 +1,118 @@
++import test, { beforeEach } from 'node:test';
++import assert from 'node:assert/strict';
++import {
++    forgetRatings,
++    onRatingsProgress,
++    ratingSources,
++    readRatings,
++    sortByRating
++} from '../src/utils/RatingsIndex.js';
++import { loadAllIds, queryCollectionFolders } from '../src/utils/LocalItemQuery.js';
++
++const ANSWERS = {
++    a: {
++        hasCache: true,
++        ratings: [
++            { source: 'imdb', value: 7.1, score: 71 },
++            { source: 'letterboxd', value: 3.9 }
++        ]
++    },
++    b: { hasCache: true, ratings: [{ source: 'imdb', value: 8.4, score: 84 }] },
++    c: { hasCache: false },
++    d: {
++        hasCache: true,
++        ratings: [
++            { source: 'imdb', value: 7.1, score: 71 },
++            { source: 'letterboxd', value: 4.2 }
++        ]
++    }
++};
++
++function fakeApi() {
++    const api = {
++        asked: [],
++        async getPluginRatings(id) {
++            api.asked.push(id);
++            if (!ANSWERS[id]) throw Object.assign(new Error('gone'), { status: 404 });
++            return ANSWERS[id];
++        },
++        async getMyRatings() {
++            return new Map([
++                ['c', 9],
++                ['a', 4]
++            ]);
++        },
++        async getItems(params) {
++            api.last = params;
++            return { Items: ['a', 'b', 'c', 'd'].map((Id) => ({ Id, Name: Id })) };
++        }
++    };
++    return api;
++}
++
++beforeEach(() => forgetRatings());
++
++test('sorts by one source, keeps the order of equal ratings, puts titles without a rating last', async () => {
++    const api = fakeApi();
++    const ids = ['a', 'b', 'c', 'd'];
++    assert.deepEqual(await sortByRating(api, ids, 'Rating:imdb', 'Descending'), ['b', 'a', 'd', 'c']);
++    assert.deepEqual(await sortByRating(api, ids, 'Rating:imdb', 'Ascending'), ['a', 'd', 'b', 'c']);
++    assert.deepEqual(await sortByRating(api, ids, 'Rating:letterboxd', 'Descending'), ['d', 'a', 'b', 'c']);
++    assert.deepEqual(await sortByRating(api, ids, 'Rating:mine', 'Descending'), ['c', 'a', 'b', 'd']);
++    // Each title is asked for once, whatever the number of sorts
++    assert.equal(api.asked.length, 4);
++    assert.deepEqual(await ratingSources(), ['imdb', 'letterboxd']);
++});
++
++test('a sort by rating works through the normal query, with the server sorting by name', async () => {
++    const api = fakeApi();
++    const ids = await loadAllIds(api, { ParentId: 'lib', SortBy: 'Rating:imdb', SortOrder: 'Descending' });
++    assert.deepEqual(ids, ['b', 'a', 'd', 'c']);
++    assert.equal(api.last.SortBy, 'SortName');
++    assert.equal(api.last.SortOrder, 'Ascending');
++});
++
++test('puts all values on one scale', () => {
++    const ratings = [
++        { source: 'letterboxd', value: 4 },
++        { source: 'whatson_imdb', value: 6 },
++        { source: 'imdb', value: 8 },
++        { source: 'metacritic', value: 77 },
++        { source: 'trakt', value: null, score: 0 }
++    ];
++    assert.deepEqual(readRatings({ hasCache: true, ratings }), { letterboxd: 80, imdb: 80, metacritic: 77 });
++});
++
++test('reports a missing plugin instead of asking for every title', async () => {
++    const api = fakeApi();
++    const many = Array.from({ length: 200 }, (_, i) => `x${i}`);
++    await assert.rejects(sortByRating(api, many, 'Rating:imdb', 'Descending'));
++    assert.ok(api.asked.length < 20);
++});
++
++test('announces progress for a long first collection only', async () => {
++    const seen = [];
++    const stop = onRatingsProgress((done, total) => seen.push([done, total]));
++    const api = { getPluginRatings: async () => ANSWERS.b };
++    await sortByRating(api, ['1', '2'], 'Rating:imdb', 'Descending');
++    assert.deepEqual(seen, [[1, 1]]);
++    const many = Array.from({ length: 100 }, (_, i) => `y${i}`);
++    await sortByRating(api, many, 'Rating:imdb', 'Descending');
++    assert.ok(seen.some(([done, total]) => done === 50 && total === 100));
++    assert.deepEqual(seen[seen.length - 1], [1, 1]);
++    stop();
++});
++
++test('shows all collections when the server links none to the library', async () => {
++    const asked = [];
++    const api = {
++        async getItems(params) {
++            asked.push(params.ParentId);
++            if (params.ParentId) return { Items: [] };
++            return { Items: [{ Id: '1', Name: 'Westerns', Type: 'BoxSet' }] };
++        }
++    };
++    const answer = await queryCollectionFolders(api, { ParentId: 'movies', CollectionFolders: '*', Limit: 50 });
++    assert.equal(answer.TotalRecordCount, 1);
++    assert.equal(asked[0], 'movies');
 +});
 diff --git a/webpack.config.cjs b/webpack.config.cjs
 index a164e462..1b465993 100644
