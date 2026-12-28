@@ -1,8 +1,8 @@
 diff --git a/src-tauri/gen/android/app/build.gradle.kts b/src-tauri/gen/android/app/build.gradle.kts
-index fe08fb8a..85db29b7 100644
+index fe08fb8a..a147f933 100644
 --- a/src-tauri/gen/android/app/build.gradle.kts
 +++ b/src-tauri/gen/android/app/build.gradle.kts
-@@ -26,7 +26,7 @@ android {
+@@ -26,11 +26,12 @@ android {
      namespace = "org.litefin.app"
      defaultConfig {
          manifestPlaceholders["usesCleartextTraffic"] = "true"
@@ -11,6 +11,12 @@ index fe08fb8a..85db29b7 100644
          minSdk = 24
          targetSdk = 37
          versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
+-        versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
++        versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0") +
++            (System.getenv("MY_BUILD")?.let { ".$it" } ?: "")
+     }
+     signingConfigs {
+         create("release") {
 diff --git a/src-tauri/gen/android/app/src/main/res/drawable/banner.png b/src-tauri/gen/android/app/src/main/res/drawable/banner.png
 index dd29e2bda556afb8f6932f78dbfb723aab931238..64c54b75572245a13ca25c27d87c5af1f46d374e 100644
 GIT binary patch
@@ -2063,10 +2069,10 @@ index 689eaeab..cdcbc72a 100644
 +    "RuleOpenHint": "Combine rules on any field: director, actor, rating, year, tag…"
  }
 diff --git a/src/locales/fr.json b/src/locales/fr.json
-index 44be0ff5..5293232c 100644
+index 9db31caa..018ef069 100644
 --- a/src/locales/fr.json
 +++ b/src/locales/fr.json
-@@ -1895,5 +1895,86 @@
+@@ -1897,5 +1897,86 @@
      "YearLabel": "Année : {0}",
      "YearValue": "{0} an",
      "Yes": "Oui",
@@ -4421,6 +4427,30 @@ index 00000000..142806a5
 +        .filter(Boolean);
 +    return answer;
 +}
+diff --git a/src/utils/VersionChecker.js b/src/utils/VersionChecker.js
+index c267d055..c16fe778 100644
+--- a/src/utils/VersionChecker.js
++++ b/src/utils/VersionChecker.js
+@@ -16,7 +16,7 @@ const log = logger.create('VersionChecker');
+ 
+ class VersionChecker {
+     constructor() {
+-        this.apiEndpoint = 'https://api.github.com/repos/MoazSalem/litefin/releases/latest';
++        this.apiEndpoint = 'https://api.github.com/repos/deazo/my-litefin/releases/latest';
+     }
+ 
+     /**
+@@ -61,7 +61,9 @@ class VersionChecker {
+             const data = await response.json();
+             const latestVersion = data.tag_name;
+             // __APP_VERSION__ is injected globally by Webpack
+-            const currentVersion = __APP_VERSION__;
++            // My Litefin adds its own build number: v2.13.0.7 is build 7, made from Litefin 2.13.0
++            // eslint-disable-next-line no-undef
++            const currentVersion = `${__APP_VERSION__}.${__MY_BUILD__}`;
+ 
+             log.debug(`Latest remote version: ${latestVersion}, Current local version: ${currentVersion}`);
+ 
 diff --git a/tests/AdvancedFilter.test.js b/tests/AdvancedFilter.test.js
 new file mode 100644
 index 00000000..25472cca
@@ -4748,3 +4778,16 @@ index 00000000..5019a47d
 +    assert.deepEqual(await list({ NameStartsWith: 'C' }), [1, 'Cannes Collections/3']);
 +    assert.deepEqual(await list({ NameLessThan: 'C', Limit: 0 }), [5]);
 +});
+diff --git a/webpack.config.cjs b/webpack.config.cjs
+index a164e462..1b465993 100644
+--- a/webpack.config.cjs
++++ b/webpack.config.cjs
+@@ -349,6 +349,8 @@ function getPlugins(tier, options = {}) {
+         new CopyWebpackPlugin({ patterns }),
+         new webpack.DefinePlugin({
+             __APP_VERSION__: JSON.stringify(require('./package.json').version),
++            // Number of the build of My Litefin, set by GitHub Actions
++            __MY_BUILD__: JSON.stringify(process.env.MY_BUILD || '0'),
+             __I18N_KEYS__: JSON.stringify(getMasterEnUsKeys())
+         })
+     ];
