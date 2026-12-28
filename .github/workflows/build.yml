@@ -1,8 +1,11 @@
 # Builds my own version of Litefin (https://github.com/MoazSalem/litefin, MPL-2.0):
-# the original source at the commit below + my-changes.patch from this repository.
+# the newest release of the original + my-changes.patch from this repository.
+# It looks for a new release every night, and also runs when my changes are updated.
 name: Build my Litefin
 
 on:
+  schedule:
+    - cron: '17 2 * * *'
   workflow_dispatch:
   push:
     paths:
@@ -11,18 +14,55 @@ on:
 
 permissions:
   contents: write
+  issues: write
 
 concurrency:
   group: build
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
-  LITEFIN_COMMIT: b033f39c7b96ba1ef5d5d3cd12b00a312797f285
+  ORIGINAL: MoazSalem/litefin
 
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.look.outputs.tag }}
+      build: ${{ steps.look.outputs.build }}
+    steps:
+      - name: Is there something new to build?
+        id: look
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          TAG=$(gh api "repos/$ORIGINAL/releases/latest" --jq .tag_name)
+          case "$TAG" in v[0-9]*) ;; *) echo "::error::Unexpected version: $TAG"; exit 1 ;; esac
+          BUILD=yes
+          if [ "$EVENT" = schedule ]; then
+            NOTES=$(gh release view --repo "$REPO" --json body --jq .body 2>/dev/null || true)
+            if printf '%s\n' "$NOTES" | grep -qxF "Based on Litefin $TAG"; then
+              BUILD=no
+              echo "Already built from $TAG."
+            elif gh issue list --repo "$REPO" --state open --limit 100 --json title --jq '.[].title' | grep -qxF "Litefin $TAG needs a new my-changes.patch"; then
+              BUILD=no
+              echo "$TAG failed before. Waiting for a new my-changes.patch."
+            fi
+          fi
+          echo "Original: $TAG, build: $BUILD"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
+
   android:
+    needs: check
+    if: needs.check.outputs.build == 'yes'
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+      MY_BUILD: ${{ github.run_number }}
     steps:
       - name: Get my changes
         uses: actions/checkout@v4
@@ -32,13 +72,20 @@ jobs:
       - name: Get the original Litefin
         uses: actions/checkout@v4
         with:
-          repository: MoazSalem/litefin
-          ref: ${{ env.LITEFIN_COMMIT }}
+          repository: ${{ env.ORIGINAL }}
+          ref: ${{ needs.check.outputs.tag }}
           path: litefin
+          # The whole history lets git fit my changes in when the original has moved on
+          fetch-depth: 0
 
       - name: Add my changes
         working-directory: litefin
-        run: git apply --whitespace=nowarn ../mine/my-changes.patch
+        run: |
+          if ! git apply --3way --whitespace=nowarn ../mine/my-changes.patch; then
+            echo "::error::Litefin $TAG changed the same lines as my-changes.patch. A new my-changes.patch is needed."
+            git status --short | grep -E '^(U|.U|AA|DD)' || true
+            exit 1
+          fi
 
       - name: Prepare the signing key
         working-directory: litefin/src-tauri/gen/android
@@ -97,7 +144,7 @@ jobs:
 
       - name: Test my changes
         working-directory: litefin
-        run: node --test tests/LocalItemQuery.test.js
+        run: node --test tests/LocalItemQuery.test.js tests/AdvancedFilter.test.js
 
       - name: Build the app
         working-directory: litefin
@@ -107,11 +154,50 @@ jobs:
           ls -l Litefin-*-Android-*.apk
 
       - name: Publish
+        id: publish
         working-directory: litefin
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
         run: |
-          gh release create "build-${{ github.run_number }}" Litefin-*-Android-*.apk \
-            --repo "${{ github.repository }}" --latest \
-            --title "My Litefin, build ${{ github.run_number }}" \
-            --notes "Litefin ${LITEFIN_COMMIT} with my-changes.patch"
+          VERSION="$(node -p "require('./package.json').version").$MY_BUILD"
+          printf 'Based on Litefin %s\n\nWith my-changes.patch from commit %s.\n' "$TAG" "$GITHUB_SHA" > ../notes.txt
+          gh release create "v$VERSION" Litefin-*-Android-*.apk \
+            --repo "$REPO" --latest --title "My Litefin $VERSION" --notes-file ../notes.txt
+          # A problem that was reported for an earlier attempt is solved now
+          gh issue list --repo "$REPO" --state open --limit 100 --json number,title \
+            --jq '.[] | select(.title | test("^Litefin v.* needs a new my-changes.patch$")) | .number' |
+            while read -r NUMBER; do gh issue close "$NUMBER" --repo "$REPO" --comment "Solved by v$VERSION."; done
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      # The list also keeps the nightly check alive: GitHub stops it after 60 days without a commit
+      - name: Add it to the list of builds
+        continue-on-error: true
+        working-directory: mine
+        env:
+          VERSION: ${{ steps.publish.outputs.version }}
+        run: |
+          [ -f BUILDS.md ] || printf '# Builds\n\n| Date | My Litefin | Made from Litefin |\n|---|---|---|\n' > BUILDS.md
+          printf '| %s | %s | %s |\n' "$(date +%F)" "$VERSION" "$TAG" >> BUILDS.md
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add BUILDS.md
+          git commit -m "Build $VERSION"
+          git pull --rebase
+          git push
+
+  report:
+    needs: [check, android]
+    if: failure() && github.event_name == 'schedule' && needs.check.outputs.build == 'yes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Report the problem once
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.check.outputs.tag }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh issue create --repo "$REPO" --title "Litefin $TAG needs a new my-changes.patch" \
+            --body "My Litefin could not be built from the new Litefin $TAG, so the last working version stays in place. Details: $RUN"
