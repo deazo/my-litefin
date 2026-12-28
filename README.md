@@ -15,7 +15,7 @@ This is an unofficial project. It is not supported by the author of Litefin, so 
   - The number of results is shown before applying, and can be limited.
   - Filters can be saved under a name. They are kept on the device.
 - **Country filter** in the filter menu, which Jellyfin itself does not offer.
-- **Back applies the filters:** there is no need to go down to Apply. Close leaves without changing anything.
+- **Back applies the filters and the sort order:** there is no need to go down to Apply. Close leaves without changing anything.
 - **Active filters are visible:** the Filter button is coloured and shows how many are active, with Clear filters right next to it.
 - **Search inside long filter lists**, such as tags. The chosen values stay at the top.
 
@@ -31,7 +31,7 @@ This is an unofficial project. It is not supported by the author of Litefin, so 
 - **Sort by any rating:** my rating, or each source found by the [MDBList Ratings plugin](https://github.com/Druidblack/Jellyfin.Plugin.MDBList_Ratings), such as IMDb, Rotten Tomatoes, Metacritic, Letterboxd or Trakt. The first sort reads the ratings of the whole library; they are then kept on the device for three weeks.
 
 ### Navigation and playback
-- **Previous and next arrows** at the top of a film opened from a library, a collection or filtered results.
+- **Previous and next arrows** at the top of a film opened from a library, a collection or filtered results. Press Up to select them, then left or right.
 - **Continue Watching: Minimum Time** (Settings > Home): a film only appears once it was watched up to 5, 10, 15, 20, 30, 45 or 60 minutes. The default is 15. Episodes always appear.
 - **Receiver Connected Through the TV (ARC)** (Settings > Playback): sends stereo or Dolby Digital 5.1 only, for a receiver that gets its sound from the TV. Off by default.
 
@@ -51,6 +51,16 @@ This is an unofficial project. It is not supported by the author of Litefin, so 
 - An account that is allowed to manage collections, for the collection tools.
 
 ## Version history
+
+### 28 December 2026: sidebar, sorting and filters in collections
+- Added: left and right on the remote go to the previous or next film while the arrows are selected.
+- Changed: Back applies the sort order, as it does for filters. Close leaves without changing anything.
+- Changed: a collection remembers its filters, like a library.
+- Changed: sidebar items the server does not offer are listed last in the settings, marked as not available.
+- Fixed: libraries hidden in the settings no longer appear in the Libraries menu of the Modern Collapsed and floating layouts.
+- Fixed: Discover and Helper Discovery no longer come back after being hidden.
+- Fixed: inside a collection, filters by 4K/HD/3D, video type, subtitles, trailer, extras, language and person had no effect.
+- Fixed: the Blu-ray and DVD filters had no effect in any library.
 
 ### 28 December 2026: ratings, arrows and clearer filters
 - Added: sort by my rating or by any MDBList source.
@@ -106,7 +116,7 @@ A new build starts when Litefin publishes a release (checked every night) or whe
 - `src/api/ApiClient.js`: calls for ratings and collections, minimum time for Continue Watching
 - `src/api/profiles/AndroidProfile.js`, `src/utils/PlayerSettings.js`, `src/pages/settings/tabs/PlayerTab.js`: receiver connected through the TV
 - `src/pages/settings/tabs/HomeTab.js`, `src/pages/settings/controllers/`: new Home setting
-- `src/utils/SidebarLayoutManager.js`: one order for every sidebar style
+- `src/utils/SidebarLayoutManager.js`, `src/components/Sidebar.js`, `src/pages/settings/tabs/SidebarTab.js`, `src/styles/modern/sidebar.css`: one order for every sidebar style, hidden items stay hidden
 - `src/utils/VersionChecker.js`, `webpack.config.cjs`: build number and update message
 - `src/utils/CardRenderer.js`: badge of the collection folders
 - `src/styles/library.css`, `src/styles/details.css`: styles
